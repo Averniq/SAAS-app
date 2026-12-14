@@ -1,3 +1,4 @@
+import { installPaymentSummaryMock } from './payment-summary-fixture.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -32,6 +33,7 @@ function harness(role = 'owner') {
   c.beginPaymentFinancialSession(c.staffUser); c.state.orders = [order];
   c.window.TableOrderCloud.loadOrders = async () => JSON.parse(JSON.stringify(c.state.orders));
   c.window.TableOrderCloud.listAuthoritativePaymentOperations = async () => [];
+  installPaymentSummaryMock(c, () => c.window.TableOrderCloud.loadOrders());
   c.window.TableOrderCloud.recordAuthoritativePayment = async () => ({ paymentId: randomUUID(), paymentStatus: 'paid', amountCents: 1000 });
   return c;
 }

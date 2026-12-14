@@ -27,11 +27,11 @@ function harness({path='/', search='', memberships=[member('sake-street')], admi
     else throw new Error('Unexpected tenant-specific request before resolution: '+url);
     return new Response(JSON.stringify(data),{status:200});
   };
-  const context=vm.createContext({window,URL,URLSearchParams,Date,Map,TextEncoder,console,fetch,APP_ROUTE:{area:'app'},staffUser:null,onboardingRestaurant:null,
+  const context=vm.createContext({setTimeout, clearTimeout, window,URL,URLSearchParams,Date,Map,TextEncoder,console,fetch,APP_ROUTE:{area:'app'},staffUser:null,onboardingRestaurant:null,qrSessionGeneration:0,
     clearIssuedQrSessionState(){events.push(['clear']);},beginPaymentFinancialSession(){events.push(['financial']);},
     showPlatformConsole(master){events.push(['platform',master]);},showRestaurantSelector(entries){events.push(['selector',entries]);},
     setGatewayVisible(value){events.push(['gateway',value]);},loadCloudDataIntoApp(){events.push(['tenant-data']);},checkDatabaseConnection(){events.push(['connection']);},
-    renderStaffSession(){events.push(['staff']);},startCloudOrderSync(){events.push(['sync']);},setView(area){events.push(['view',area]);},
+    renderStaffSession(){events.push(['staff']);},startCloudOrderSync(){events.push(['sync']);},setView(area){events.push(['view',area]);return true;},
     showOwnerAuth(){events.push(['login']);},setOwnerFlowError(message){events.push(['error',message]);}
   });
   vm.runInContext(cloudSource,context);
@@ -96,7 +96,7 @@ for(const path of ['/', '/login']) {
   const context={window:h.window,document:{addEventListener(){}},staffUser:null,
     renderTabs(){},bindGlobalActions(){},render(){},
     checkDatabaseConnection(){observed.push('connection');},loadCloudDataIntoApp(){observed.push('tenant-data');},
-    initializeStaffAuth(){observed.push('staff-auth');},initializeAccountFlow(){observed.push('account-flow');},
+    initializeStaffAuth(){observed.push('staff-auth');},async initializeAccountFlow(){observed.push('account-flow');},
     startCustomerOrderStatusSync(){observed.push('customer-sync');}
   };
   vm.runInNewContext(routeHelpers+'\n'+startup,context);
@@ -116,5 +116,7 @@ const friendlyErrors = appSource.slice(appSource.indexOf('function setOwnerFlowE
   assert.equal(node.textContent,'Choose a restaurant to continue.');
   context.setOwnerFlowError('This account does not have access to this restaurant.');
   assert.equal(node.textContent,'This account does not have access to this restaurant.');
+  context.setOwnerFlowError('PLATFORM_RESTAURANT_ACCESS_DENIED');
+  assert.equal(node.textContent,'Your platform account needs an active staff membership to open this restaurant workspace.');
 }
 console.log('Friendly tenant-selection error mapping: PASS');
