@@ -25,6 +25,10 @@ const server=createServer(async(req,res)=>{
    const chunks=[];for await(const chunk of req)chunks.push(chunk);
    const call=JSON.parse(Buffer.concat(chunks).toString());calls.push(call);
    const url=new URL(call.url);let data=[];
+   if(failurePath==='invalid-qr'&&url.pathname.endsWith('/rpc/get_public_qr_order_context')){
+    res.writeHead(400,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({code:'P0001',message:'PUBLIC_TOKEN_NOT_FOUND'}));return;
+   }
    if(failurePath&&url.pathname.endsWith(failurePath)){res.writeHead(503,{'Content-Type':'application/json'});res.end(JSON.stringify({message:'Restaurant access is temporarily unavailable. Please try again.'}));return;}
    if(url.pathname.endsWith('/token'))data=session();
    else if(url.pathname.endsWith('/user'))data=user;
@@ -206,6 +210,21 @@ try {
      assert.equal(await visible('customer'),false,role+' default never reveals customer');
     }
    }
+   for(const [failure,title,hint] of [
+    ['invalid-qr','QR code unavailable','Ask staff for a current QR code. If you tried to order, check with staff before ordering again.'],
+    ['/rpc/get_public_qr_order_context','Menu unavailable','Check your connection and reload this page.']
+   ]){
+    await begin('/order/test-failed-token',false);
+    failurePath=failure;holdApp=false;releaseApp();
+    await waitFor('document.getElementById("customerTableName").textContent === '+JSON.stringify(hint),failure);
+    assert.equal(await evaluate('document.getElementById("restaurantTitle").textContent'),title);
+    assert.equal(await evaluate('document.getElementById("submitOrder").disabled'),true);
+    assert.equal(await visible('customerTableName'),true);
+    assert.equal(await evaluate('document.getElementById("openStatus").textContent'),'Status unknown');
+    assert.equal(await evaluate('document.getElementById("submitOrder").textContent'),'Ordering unavailable');
+    assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'),true);
+    failurePath='';
+   }
    await begin('/order/test-opaque-token',false);holdApp=false;releaseApp();
    await waitFor('document.getElementById("customerTableName").textContent === "Table 6" && !document.body.classList.contains("startup-pending")','public QR ordering resolves');
    assert.equal(await visible('customer'),true,'Public QR ordering retains customer UI');
@@ -223,6 +242,12 @@ try {
      // The first request reached the service. Reload before its response arrives,
      // then simulate a browser that temporarily denies only the QR storage reads.
      const original=calls.find(c=>new URL(c.url).pathname.endsWith('/rpc/submit_public_qr_order')).options.body;
+     failurePath='invalid-qr';
+     await send('Page.reload');
+     await waitFor('document.getElementById("customerTableName")?.textContent.includes("check with staff before ordering again")','lost acknowledgement and expired link');
+     assert.equal(await evaluate('document.getElementById("submitOrder").disabled'),true);
+     assert.equal(calls.filter(c=>new URL(c.url).pathname.endsWith('/rpc/submit_public_qr_order')).length,1);
+     failurePath='';
      const {identifier}=await send('Page.addScriptToEvaluateOnNewDocument',{source:`
        window.blockQrReads=true;
        const get=Storage.prototype.getItem;

@@ -1944,7 +1944,7 @@ function renderTablePicker() {
     const lockedTable = applyLockedTableSelection();
     picker.classList.add("hidden");
     picker.disabled = true;
-    document.getElementById("customerTableName").textContent = lockedTable ? lockedTable.name : "Loading table...";
+    document.getElementById("customerTableName").textContent = lockedTable ? lockedTable.name : (state.tableLoadError || "Loading table...");
     return;
   }
 
@@ -2098,7 +2098,7 @@ function renderCart() {
   document.getElementById("clearCart").disabled = cartLocked;
   document.getElementById("orderNote").readOnly = cartLocked;
   document.getElementById("submitOrder").disabled = awaitingDraft || publicOrderSubmissionInProgress || (!profile.isOpen && !state.publicOrderPendingSubmission) || !entries.length;
-  document.getElementById("submitOrder").textContent = state.publicOrderPendingSubmission ? "Retry order confirmation" : profile.isOpen ? "Review Order" : "Ordering Closed";
+  document.getElementById("submitOrder").textContent = state.publicOrderPendingSubmission ? "Retry order confirmation" : state.tableLoadError ? "Ordering unavailable" : profile.isOpen ? "Review Order" : "Ordering Closed";
   renderMobileCustomerControls(entries);
   renderOrderConfirmation();
   list.querySelectorAll("[data-inc]").forEach((button) => {
@@ -3512,7 +3512,7 @@ function renderBrand() {
   const profile = restaurant();
   document.getElementById("restaurantTitle").textContent = profile.name;
   document.getElementById("brandSubtitle").textContent = profile.subtitle || defaultRestaurant.subtitle;
-  document.getElementById("openStatus").textContent = profile.isOpen ? "Open" : "Closed";
+  document.getElementById("openStatus").textContent = state.tableLoadError ? "Status unknown" : profile.isOpen ? "Open" : "Closed";
   document.getElementById("openStatus").className = `status-pill ${profile.isOpen ? "ready" : ""}`;
 
   const logo = document.getElementById("brandLogo");
@@ -4433,6 +4433,7 @@ async function loadCloudDataIntoApp(options = {}) {
     state.soldOutIds = cloud.menuItems.filter((item) => item.is_available === false || item.sold_out).map((item) => item.local_id);
     if (isAuthenticatedDashboardRoute()) dashboardCatalogueState = "ready";
 
+    if (APP_ROUTE.area === "order") delete state.tableLoadError;
     const draftReady = restorePublicOrderDraft();
     if (APP_ROUTE.area !== "order") saveState();
     render();
@@ -4447,6 +4448,17 @@ async function loadCloudDataIntoApp(options = {}) {
     return true;
   } catch (error) {
     if (isAuthenticatedDashboardRoute()) { dashboardCatalogueState = "error"; renderMenu(); }
+    // Keep a previously loaded table and pending order intact on a failed refresh.
+    if (APP_ROUTE.area === "order" && !state.restaurant.cloudId) {
+      const invalid = error.code === "P0001" && error.message === "PUBLIC_TOKEN_NOT_FOUND";
+      state.restaurant.name = invalid ? "QR code unavailable" : "Menu unavailable";
+      state.tableLoadError = invalid
+        ? "Ask staff for a current QR code. If you tried to order, check with staff before ordering again."
+        : "Check your connection and reload this page.";
+      renderBrand();
+      renderTablePicker();
+      renderCart();
+    }
     if (!silent) setDatabaseStatus("error", "Cloud load failed", error.message);
     return false;
   } finally {
