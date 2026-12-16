@@ -27,7 +27,7 @@ function createClient({ role = "owner", metadata = "available", platform = false
     location: { pathname: "/dashboard/sake-street/frontdesk", search: "", hash: "", href: "https://local.example.invalid/dashboard/sake-street/frontdesk" },
     localStorage: { getItem: (key) => storage.get(key) || null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) }
   };
-  const context = vm.createContext({ window, URLSearchParams, console: { warn() {} }, fetch: async (url) => {
+  const context = vm.createContext({ setTimeout, clearTimeout, window, URLSearchParams, console: { warn() {} }, fetch: async (url) => {
     requests.push(url);
     if (url.includes("restaurant_staff?")) return reply([{ restaurant_id: restaurantId, role, restaurants: restaurant }]);
     if (url.includes("platform_admins?")) return reply(platform ? [{ user_id: userId }] : []);

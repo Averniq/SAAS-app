@@ -15,7 +15,7 @@ function harness(role='owner') {
  let response,release,fail=false; const stored=new Map([['aveniq-owner-session',JSON.stringify({access_token:'synthetic-session',expires_at:Math.floor(Date.now()/1000)+3600,user:{id:'owner-id'}})]]);
  const window={TABLEORDER_SUPABASE:{url:'https://fixture.invalid',publishableKey:'fixture-public-key'},localStorage:{getItem:k=>stored.get(k)},location:{pathname:'/dashboard/sake-street/dashboard',search:''}};
  const fetch=async(url,options)=>{calls.push({url,options});if(release)await new Promise(done=>{release.done=done});if(fail)throw Error('Synthetic network failure');return {ok:true,text:async()=>JSON.stringify(response===undefined?[{id:table.cloudId,local_id:table.id,restaurant_id:tenant,name:'Patio 1',table_name:'Patio 1'}]:response)}};
- vm.runInNewContext(client,{window,fetch,URLSearchParams});
+ vm.runInNewContext(client,{window,fetch,URLSearchParams,setTimeout,clearTimeout});
  const list={innerHTML:'',querySelectorAll:()=>[]};
  const context=vm.createContext({window,state,staffUser:{id:'owner-id',restaurantId:tenant,role},qrSessionGeneration:1,reportRequestId:3,reportLoading:true,reportDashboard:{old:true},reportData:{tables:{old:true}},reportError:'',
  allTables:()=>state.tables,restaurant:()=>({cloudId:tenant}),openOrdersForTable:()=>[order],issuedQrUrl:()=> 'https://fixture.invalid/order/synthetic-public-original',hasUnrecoverablePublicQrToken:()=>false,canManagePublicQrTokens:()=>false,qrCardActionLabel:()=> 'Rotate',

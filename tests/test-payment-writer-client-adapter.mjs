@@ -25,7 +25,7 @@ const window = {
   localStorage: { getItem: (key) => storage.get(key) || null, setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) },
   crypto: globalThis.crypto
 };
-const context = vm.createContext({ window, URLSearchParams, fetch: async (url, options = {}) => {
+const context = vm.createContext({ setTimeout, clearTimeout, window, URLSearchParams, fetch: async (url, options = {}) => {
   requests.push({ url, options });
   if (rejectCanonical && url.endsWith('/rpc/record_authoritative_payment')) throw new Error('ambiguous network failure');
   if (url.includes("restaurant_staff?")) return response([{ restaurant_id: "20000000-0000-4000-8000-000000000001", role: "cashier", restaurants: { slug: "sake-street", name: "Sake Street", status: "active" } }]);

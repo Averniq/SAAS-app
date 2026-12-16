@@ -5,7 +5,7 @@ const src=readFileSync(new URL('../supabase-client.js',import.meta.url),'utf8');
 const user={id:'actor',email:'owner@local.test'}; const session={access_token:'synthetic-session',expires_at:Math.floor(Date.now()/1000)+3600,user};
 let calls=[],response={};const saved=new Map([['aveniq-owner-session',JSON.stringify(session)]]);
 const window={TABLEORDER_SUPABASE:{url:'http://127.0.0.1:54321',publishableKey:'synthetic-public'},localStorage:{getItem:k=>saved.get(k)||null,setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)},location:{pathname:'/dashboard/local/setup',search:''}};
-vm.runInNewContext(src,{window,URLSearchParams,fetch:async(url,options)=>{calls.push({url,options});return {ok:true,text:async()=>JSON.stringify(response)}}});
+vm.runInNewContext(src,{window,URLSearchParams,setTimeout,clearTimeout,AbortController,AbortSignal,fetch:async(url,options)=>{calls.push({url,options});return {ok:true,text:async()=>JSON.stringify(response)}}});
 const cloud=window.TableOrderCloud;
 assert.equal(cloud.createRestaurantInvite,undefined,'Browser must not expose a raw-token invitation reservation adapter');
 assert.equal(typeof cloud.updateRestaurantStaff,'function','Staff edits require a tenant-scoped RPC adapter');

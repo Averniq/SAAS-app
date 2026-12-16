@@ -1,10 +1,201 @@
 (function createAveniqCloud() {
   const config = window.TABLEORDER_SUPABASE || {};
   const SESSION_KEY = "aveniq-owner-session";
-  let authSession = readStoredSession();
+  const AUTH_EPOCH_KEY = SESSION_KEY + ":epoch";
+  const SESSION_REVISION_KEY = SESSION_KEY + ":revision";
+  const AUTH_DB_NAME = "aveniq-auth";
+  const AUTH_DB_STORE = "sessions";
+  const durableAuthStorage = Boolean(window.indexedDB?.open);
+  let durableAuthHydrated = false;
+  let durableSessionRaw = null;
+  let durableAuthDatabase = null;
+  let durableAuthLoad = null;
+  let durableAuthChannel = null;
+  function openDurableAuthDatabase() {
+    if (durableAuthDatabase) return Promise.resolve(durableAuthDatabase);
+    return new Promise((resolve, reject) => {
+      const request = window.indexedDB.open(AUTH_DB_NAME, 1);
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains(AUTH_DB_STORE)) request.result.createObjectStore(AUTH_DB_STORE);
+      };
+      request.onsuccess = () => { durableAuthDatabase = request.result; resolve(durableAuthDatabase); };
+      request.onerror = () => reject(request.error || new Error("AUTH_STORAGE_OPEN_FAILED"));
+      request.onblocked = () => reject(new Error("AUTH_STORAGE_BLOCKED"));
+    });
+  }
+  async function readDurableAuthRecord() {
+    const database = await openDurableAuthDatabase();
+    return new Promise((resolve, reject) => {
+      const transaction = database.transaction(AUTH_DB_STORE, "readonly");
+      const request = transaction.objectStore(AUTH_DB_STORE).get(SESSION_KEY);
+      request.onsuccess = () => resolve(request.result || null);
+      request.onerror = () => reject(request.error || new Error("AUTH_STORAGE_READ_FAILED"));
+      transaction.onabort = () => reject(transaction.error || new Error("AUTH_STORAGE_READ_ABORTED"));
+    });
+  }
+  async function writeDurableAuthRecord(record) {
+    const database = await openDurableAuthDatabase();
+    return new Promise((resolve, reject) => {
+      let transaction;
+      try { transaction = database.transaction(AUTH_DB_STORE, "readwrite", { durability: "strict" }); }
+      catch (error) {
+        if (!(error instanceof TypeError)) { reject(error); return; }
+        try { transaction = database.transaction(AUTH_DB_STORE, "readwrite"); }
+        catch (fallbackError) { reject(fallbackError); return; }
+      }
+      transaction.objectStore(AUTH_DB_STORE).put(record, SESSION_KEY);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error("AUTH_STORAGE_WRITE_FAILED"));
+      transaction.onabort = () => reject(transaction.error || new Error("AUTH_STORAGE_WRITE_ABORTED"));
+    });
+  }
+  function publishDurableAuthRevision() {
+    try { window.localStorage.setItem(SESSION_REVISION_KEY, String(Date.now()) + ":" + (window.crypto?.randomUUID?.() || Math.random())); } catch {}
+    try { durableAuthChannel?.postMessage("reload"); } catch {}
+  }
+  async function reloadDurableAuthState() {
+    if (!durableAuthStorage) return;
+    const record = await readDurableAuthRecord();
+    let epoch = window.localStorage.getItem(AUTH_EPOCH_KEY) || null;
+    if (record?.epoch != null && epoch === null) {
+      window.localStorage.setItem(AUTH_EPOCH_KEY, record.epoch);
+      epoch = record.epoch;
+    }
+    durableAuthHydrated = true;
+    durableSessionRaw = record?.state === "authenticated" && record.epoch === epoch ? JSON.stringify(record.session) : null;
+  }
+  async function ensureDurableAuthHydrated() {
+    if (!durableAuthStorage || durableAuthHydrated) return;
+    if (durableAuthLoad) return durableAuthLoad;
+    durableAuthLoad = (async () => {
+      const record = await readDurableAuthRecord();
+      let epoch = window.localStorage.getItem(AUTH_EPOCH_KEY) || null;
+      const legacyRaw = window.localStorage.getItem(SESSION_KEY);
+      if (record) {
+        if (record.epoch != null && epoch === null) {
+          window.localStorage.setItem(AUTH_EPOCH_KEY, record.epoch);
+          epoch = record.epoch;
+        }
+        durableAuthHydrated = true;
+        durableSessionRaw = record.state === "authenticated" && record.epoch === epoch ? JSON.stringify(record.session) : null;
+        if (legacyRaw !== null) window.localStorage.removeItem(SESSION_KEY);
+      } else if (legacyRaw) {
+        const legacy = JSON.parse(legacyRaw);
+        if (legacy && (legacy._auth_epoch ?? null) === epoch && legacy.access_token && legacy.refresh_token) {
+          await writeDurableAuthRecord({ state: "authenticated", epoch, session: legacy });
+          durableSessionRaw = JSON.stringify(legacy);
+          window.localStorage.removeItem(SESSION_KEY);
+          publishDurableAuthRevision();
+        } else {
+          durableSessionRaw = null;
+          window.localStorage.removeItem(SESSION_KEY);
+        }
+        durableAuthHydrated = true;
+      } else {
+        durableSessionRaw = null;
+        durableAuthHydrated = true;
+      }
+      // Initial hydration is not a cross-tab identity change. Prime the
+      // synchronous view before getSession reconciles so the app does not
+      // mistake its restored login for an external logout/navigation event.
+      const hydratedState = readStoredAuthState();
+      authSession = readStoredSession(hydratedState);
+      observedSession = hydratedState.session;
+      observedEpoch = hydratedState.epoch;
+    })().catch(error => { durableAuthHydrated = false; durableAuthLoad = null; authStorageAvailable = false; throw sessionPersistenceError(error); })
+      .finally(() => { if (durableAuthHydrated) durableAuthLoad = null; });
+    return durableAuthLoad;
+  }
+  function readStoredAuthState() {
+    try {
+      return { available: true, session: durableAuthStorage && durableAuthHydrated ? durableSessionRaw : window.localStorage.getItem(SESSION_KEY), epoch: window.localStorage.getItem(AUTH_EPOCH_KEY) || null };
+    } catch { return { available: false, session: null, epoch: null }; }
+  }
+  try {
+    if (durableAuthStorage && typeof window.BroadcastChannel === "function") {
+      durableAuthChannel = new window.BroadcastChannel(SESSION_REVISION_KEY);
+      durableAuthChannel.addEventListener("message", event => {
+        if (event.data === "reload") reloadDurableAuthState().then(() => reconcileSession()).catch(() => { authStorageAvailable = false; reconcileSession(); });
+      });
+    }
+  } catch {}
+  let pendingSessionWrite = null;
+  const invalidatedEpochs = new Set();
+  const initialAuthStorage = readStoredAuthState();
+  let authStorageAvailable = initialAuthStorage.available;
+  let authSession = readStoredSession(initialAuthStorage);
   let recoverySession = null;
   let activeMembership = null;
   let activePlatformDashboard = null;
+  let observedSession = initialAuthStorage.session;
+  let observedEpoch = initialAuthStorage.epoch;
+  let authGeneration = 0;
+  let refreshInFlight = null;
+  let sessionCleanup = Promise.resolve();
+  const authenticatedRequests = new Set();
+
+  function authStateError() { return new Error("Authentication changed. Please sign in again."); }
+
+  function notifyAuthChange(external) {
+    // Only state flags cross the UI boundary; never tokens or user data.
+    if (window.dispatchEvent && window.CustomEvent) window.dispatchEvent(new window.CustomEvent("aveniq:auth-state-change", {
+      detail: { signedIn: Boolean(authSession), external }
+    }));
+  }
+
+  function invalidateActiveState(external) {
+    authGeneration++;
+    activeMembership = null;
+    activePlatformDashboard = null;
+    for (const controller of authenticatedRequests) controller.abort();
+    authenticatedRequests.clear();
+    notifyAuthChange(external);
+  }
+
+  function reconcileSession() {
+    const state = readStoredAuthState();
+    if (!state.available) {
+      const previous = authSession;
+      authStorageAvailable = false;
+      authSession = null;
+      if (previous) invalidateActiveState(true);
+      return;
+    }
+    const { session: raw, epoch } = state;
+    const changed = !authStorageAvailable || raw !== observedSession || epoch !== observedEpoch;
+    authStorageAvailable = true;
+    if (!changed) return;
+    const previous = authSession;
+    if (pendingSessionWrite && pendingSessionWrite.epoch === epoch && raw !== pendingSessionWrite.raw) {
+      authSession = null;
+      observedSession = raw;
+      observedEpoch = epoch;
+      if (previous) invalidateActiveState(true);
+      return;
+    }
+    authSession = readStoredSession(state);
+    const identityChanged = epoch !== observedEpoch || !authSession || !previous
+      || (previous.user?.id && authSession.user?.id && previous.user.id !== authSession.user.id);
+    observedSession = raw;
+    observedEpoch = epoch;
+    if (identityChanged) invalidateActiveState(true);
+  }
+
+  function sessionSnapshot() {
+    reconcileSession();
+    return { generation: authGeneration, raw: observedSession, epoch: observedEpoch };
+  }
+
+  function isCurrentSession(snapshot) {
+    reconcileSession();
+    return snapshot.generation === authGeneration && snapshot.raw === observedSession && snapshot.epoch === observedEpoch;
+  }
+
+  window.addEventListener?.("storage", event => {
+    if (event.key === SESSION_REVISION_KEY) {
+      reloadDurableAuthState().then(() => reconcileSession()).catch(() => { authStorageAvailable = false; reconcileSession(); });
+    } else if (event.key === SESSION_KEY || event.key === AUTH_EPOCH_KEY || event.key === null) reconcileSession();
+  });
 
   function routeContext() {
     const parts = window.location.pathname.split("/").filter(Boolean).map(decodeURIComponent);
@@ -24,18 +215,150 @@
     return selected || (activeAccessToken() ? "" : config.restaurantSlug || "demo");
   }
 
-  function readStoredSession() {
-    try { return JSON.parse(window.localStorage.getItem(SESSION_KEY) || "null"); } catch { return null; }
+  function readStoredSession(state = readStoredAuthState()) {
+    try {
+      if (!state.available) return null;
+      const session = JSON.parse(state.session || "null");
+      const epoch = state.epoch;
+      // Legacy sessions are accepted only before the first lifecycle marker.
+      // A stale publication is never authoritative after logout/account switch.
+      return session && (session._auth_epoch ?? null) === epoch && !invalidatedEpochs.has(epoch) ? session : null;
+    } catch { return null; }
   }
 
-  function storeSession(session) {
-    authSession = session ? { ...session, expires_at: session.expires_at || Math.floor(Date.now() / 1000) + Number(session.expires_in || 3600) } : null;
-    if (authSession) window.localStorage.setItem(SESSION_KEY, JSON.stringify(authSession));
-    else window.localStorage.removeItem(SESSION_KEY);
+  function sessionPersistenceError(cause) {
+    const error = new Error("Browser storage is temporarily unavailable. Your sign-in could not be saved. Check browser storage settings and try again.", cause ? { cause } : undefined);
+    error.code = "SESSION_PERSISTENCE_UNAVAILABLE";
+    return error;
+  }
+
+  async function persistPendingSessionWrite() {
+    if (!pendingSessionWrite) return false;
+    const pending = pendingSessionWrite;
+    try {
+      const epoch = window.localStorage.getItem(AUTH_EPOCH_KEY) || null;
+      if (epoch !== pending.epoch) {
+        pendingSessionWrite = null;
+        reconcileSession();
+        return false;
+      }
+      if (durableAuthStorage) {
+        await writeDurableAuthRecord({ state: "authenticated", epoch: pending.epoch, session: pending.session });
+        durableAuthHydrated = true;
+        durableSessionRaw = pending.raw;
+        window.localStorage.removeItem(SESSION_KEY);
+        publishDurableAuthRevision();
+      } else {
+        window.localStorage.setItem(SESSION_KEY, pending.raw);
+      }
+      if ((!durableAuthStorage && window.localStorage.getItem(SESSION_KEY) !== pending.raw)
+          || (window.localStorage.getItem(AUTH_EPOCH_KEY) || null) !== pending.epoch) {
+        throw sessionPersistenceError();
+      }
+      authStorageAvailable = true;
+    } catch { authStorageAvailable = false; throw sessionPersistenceError(); }
+    if (pendingSessionWrite !== pending) return false;
+    pendingSessionWrite = null;
+    authSession = pending.session;
+    observedSession = pending.raw;
+    observedEpoch = pending.epoch;
+    invalidatedEpochs.delete(pending.epoch);
+    return true;
+  }
+
+  function withSessionLock(action) {
+    const locks = window.navigator?.locks;
+    return locks?.request
+      ? locks.request(SESSION_KEY + ":refresh", { mode: "exclusive",
+        ...(typeof AbortSignal !== "undefined" ? {signal: AbortSignal.timeout(25000)} : {}) }, action)
+      : action();
+  }
+
+  async function publishAuthenticatedSession(session, snapshot) {
+    return withSessionLock(async () => {
+      reconcileSession();
+      // Every explicit login/logout begins a new epoch. Rotation alone may have
+      // changed the old record while this login was waiting for the shared lock.
+      if (observedEpoch !== snapshot.epoch) throw authStateError();
+      return storeSession(session, true, snapshot.epoch);
+    });
+  }
+
+  async function storeSession(session, establish = false, epoch = observedEpoch) {
+    if (!session) {
+      authSession = null;
+      pendingSessionWrite = null;
+      // Invalidate across tabs synchronously; physical cleanup shares the
+      // publication lock so it cannot erase a newer login or race a rotation.
+      const previousEpoch = observedEpoch;
+      const invalidatedEpoch = String(Date.now()) + ":" + (window.crypto?.randomUUID?.() || Math.random());
+      if (previousEpoch) invalidatedEpochs.add(previousEpoch);
+      observedEpoch = invalidatedEpoch;
+      durableSessionRaw = null;
+      durableAuthHydrated = durableAuthStorage;
+      let epochPersisted = false;
+      try { window.localStorage.setItem(AUTH_EPOCH_KEY, invalidatedEpoch); epochPersisted = true; authStorageAvailable = true; } catch { authStorageAvailable = false; }
+      try { observedSession = window.localStorage.getItem(SESSION_KEY); authStorageAvailable = true; } catch { observedSession = null; authStorageAvailable = false; }
+      invalidateActiveState(false);
+      sessionCleanup = Promise.resolve(withSessionLock(async () => {
+        try {
+          let currentEpoch = null, epochReadable = true;
+          try { currentEpoch = window.localStorage.getItem(AUTH_EPOCH_KEY) || null; }
+          catch { epochReadable = false; authStorageAvailable = false; }
+          if (epochPersisted && epochReadable && currentEpoch !== invalidatedEpoch) return;
+          if (!epochPersisted && epochReadable && currentEpoch !== null && currentEpoch !== previousEpoch) return;
+          if (!epochPersisted) {
+            let epochVerified = false;
+            try { window.localStorage.setItem(AUTH_EPOCH_KEY, invalidatedEpoch); epochVerified = window.localStorage.getItem(AUTH_EPOCH_KEY) === invalidatedEpoch; } catch {}
+            if (!epochVerified) authStorageAvailable = false;
+          }
+          if (durableAuthStorage) {
+            await writeDurableAuthRecord({ state: "signed_out", epoch: invalidatedEpoch });
+            durableSessionRaw = null;
+            durableAuthHydrated = true;
+            publishDurableAuthRevision();
+          }
+          window.localStorage.removeItem(SESSION_KEY);
+          observedSession = null;
+          authStorageAvailable = true;
+        } catch {}
+      }));
+      return null;
+    }
+    const nextSession = { ...session, _auth_epoch: epoch,
+      expires_at: session.expires_at || Math.floor(Date.now() / 1000) + Number(session.expires_in || 3600) };
+    const raw = JSON.stringify(nextSession);
+    try {
+      if (durableAuthStorage) {
+        await writeDurableAuthRecord({ state: "authenticated", epoch, session: nextSession });
+        durableAuthHydrated = true;
+        durableSessionRaw = raw;
+        window.localStorage.removeItem(SESSION_KEY);
+        publishDurableAuthRevision();
+      } else {
+        window.localStorage.setItem(SESSION_KEY, raw);
+      }
+      if ((!durableAuthStorage && window.localStorage.getItem(SESSION_KEY) !== raw)
+          || (window.localStorage.getItem(AUTH_EPOCH_KEY) || null) !== epoch) {
+        throw sessionPersistenceError();
+      }
+      authStorageAvailable = true;
+    } catch {
+      authStorageAvailable = false;
+      pendingSessionWrite = { session: nextSession, raw, epoch };
+      throw sessionPersistenceError();
+    }
+    pendingSessionWrite = null;
+    authSession = nextSession;
+    observedSession = raw;
+    observedEpoch = epoch;
+    invalidatedEpochs.delete(epoch);
+    if (establish) invalidateActiveState(false);
     return authSession;
   }
 
   function activeAccessToken() {
+    reconcileSession();
     if (!authSession?.access_token || Number(authSession.expires_at || 0) <= Math.floor(Date.now() / 1000) + 15) return "";
     return authSession.access_token;
   }
@@ -47,46 +370,101 @@
     if (!response.ok) {
       const error = new Error(data?.msg || data?.message || data?.error_description || data?.hint || `Supabase request failed (${response.status}).`);
       error.status = response.status;
-      error.code = data?.code || data?.error || "";
+      error.code = data?.error_code || data?.code || data?.error || "";
       throw error;
     }
     return data;
   }
 
+  async function boundedResponse(url, options = {}) {
+    // Bound headers AND body consumption, including transports which ignore abort.
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer, onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => {
+        const reason = options.signal?.reason || new Error("Request interrupted. Retry when the connection is available.");
+        controller?.abort(reason);
+        reject(reason);
+      };
+      if (options.signal?.aborted) onAbort();
+      else options.signal?.addEventListener?.("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        controller?.abort();
+        reject(new Error("Request timed out. Retry when the connection is available."));
+      }, 15000);
+    });
+    try {
+      return await Promise.race([
+        (async () => {
+          if (options.signal?.aborted) throw new Error("Request interrupted.");
+          return parseResponse(await fetch(url, { ...options, signal: controller?.signal || options.signal }));
+        })(), aborted
+      ]);
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener?.("abort", onAbort);
+    }
+  }
+
+  async function authenticatedFetch(url, options, token) {
+    reconcileSession();
+    if (!token || token !== activeAccessToken()) throw authStateError();
+    const generation = authGeneration;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    if (controller) authenticatedRequests.add(controller);
+    const signal = controller && options.signal && typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([controller.signal, options.signal]) : options.signal || controller?.signal;
+    try {
+      const result = await boundedResponse(url, { ...options, ...(signal ? {signal} : {}) });
+      reconcileSession();
+      if (generation !== authGeneration) throw authStateError();
+      return result;
+    } catch (error) {
+      reconcileSession();
+      if (error.status === 401 && generation === authGeneration && token === activeAccessToken()) await storeSession(null);
+      throw error;
+    } finally { if (controller) authenticatedRequests.delete(controller); }
+  }
+
   async function request(path, options = {}) {
     if (!config.url || !config.publishableKey) throw new Error("Supabase configuration is missing.");
     const { accessToken, ...fetchOptions } = options;
-    const response = await fetch(`${config.url}/rest/v1/${path}`, {
-      ...fetchOptions,
-      headers: {
-        apikey: config.publishableKey,
-        Authorization: `Bearer ${accessToken || activeAccessToken() || config.publishableKey}`,
-        "Content-Type": "application/json",
-        ...(options.headers || {})
-      }
-    });
-    return parseResponse(response);
+    const publicRequest = /^rpc\/(get_public_qr_order_context|submit_public_qr_order|get_public_qr_order_status)$/.test(path);
+    const token = publicRequest ? config.publishableKey : accessToken || activeAccessToken();
+    const init = { ...fetchOptions, headers: {
+      "Content-Type": "application/json", ...(options.headers || {}),
+      apikey: config.publishableKey, Authorization: `Bearer ${token || config.publishableKey}`
+    }};
+    if (!publicRequest) return authenticatedFetch(`${config.url}/rest/v1/${path}`, init, token);
+    return boundedResponse(`${config.url}/rest/v1/${path}`, init);
   }
 
   async function authRequest(path, options = {}) {
     if (!config.url || !config.publishableKey) throw new Error("Supabase configuration is missing.");
-    const response = await fetch(`${config.url}/auth/v1/${path}`, {
-      ...options,
-      headers: {
-        apikey: config.publishableKey,
-        Authorization: `Bearer ${options.accessToken || activeAccessToken() || config.publishableKey}`,
-        "Content-Type": "application/json",
-        ...(options.headers || {})
-      }
-    });
-    return parseResponse(response);
+    const { accessToken, ...fetchOptions } = options;
+    const token = accessToken || activeAccessToken();
+    const init = { ...fetchOptions, headers: {
+      "Content-Type": "application/json", ...(options.headers || {}),
+      apikey: config.publishableKey, Authorization: `Bearer ${token || config.publishableKey}`
+    }};
+    if (path === "user") return authenticatedFetch(`${config.url}/auth/v1/${path}`, init, token);
+    return boundedResponse(`${config.url}/auth/v1/${path}`, init);
   }
 
   async function signUp(email, password) {
     const redirectTo = window.location.href.split("#")[0];
-    const result = await authRequest(`signup?redirect_to=${encodeURIComponent(redirectTo)}`, { method: "POST", body: JSON.stringify({ email: String(email || "").trim().toLowerCase(), password }) });
-    if (result?.access_token) storeSession(result);
-    return result;
+    const invalidation = storeSession(null), cleanup = sessionCleanup, snapshot = sessionSnapshot();
+    await Promise.all([invalidation, cleanup]);
+    return withSessionLock(async () => {
+      if (window.localStorage.getItem(AUTH_EPOCH_KEY) !== snapshot.epoch) throw authStateError();
+      const result = await authRequest(`signup?redirect_to=${encodeURIComponent(redirectTo)}`, {
+        method: "POST", body: JSON.stringify({ email: String(email || "").trim().toLowerCase(), password }),
+        signal: typeof AbortSignal !== "undefined" ? AbortSignal.timeout(10000) : undefined
+      });
+      if (window.localStorage.getItem(AUTH_EPOCH_KEY) !== snapshot.epoch) throw authStateError();
+      if (result?.access_token) await storeSession(result, true, snapshot.epoch);
+      return result;
+    });
   }
 
   let recoveryClient = null;
@@ -275,7 +653,7 @@
     } finally { recoveryBusy = false; }
   }
 
-  function consumeAuthRedirect() {
+  async function consumeAuthRedirect() {
     const recoveryParams = new URLSearchParams(window.location.hash.slice(1));
     if (recoveryParams.get("type") === "recovery") {
       window.location.pathname = "/reset-password";
@@ -287,13 +665,15 @@
     const accessToken = params.get("access_token");
     const refreshToken = params.get("refresh_token");
     if (!accessToken || !refreshToken) return null;
-    const session = storeSession({
+    const invalidation = storeSession(null), cleanup = sessionCleanup, snapshot = sessionSnapshot();
+    await Promise.all([invalidation, cleanup]);
+    const session = await publishAuthenticatedSession({
       access_token: accessToken,
       refresh_token: refreshToken,
       expires_in: Number(params.get("expires_in")) || 3600,
       token_type: params.get("token_type") || "bearer",
       user: null
-    });
+    }, snapshot);
     window.history.replaceState({}, "", window.location.pathname + window.location.search);
     return session;
   }
@@ -301,28 +681,87 @@
   async function signInWithPassword(emailOrUsername, password) {
     const value = String(emailOrUsername || "").trim().toLowerCase();
     const email = value.includes("@") ? value : (value === String(config.staffUsername || "staff").toLowerCase() ? config.staffEmail : value);
-    const session = await authRequest("token?grant_type=password", { method: "POST", body: JSON.stringify({ email, password }) });
-    return storeSession(session);
+    const invalidation = storeSession(null), cleanup = sessionCleanup, snapshot = sessionSnapshot();
+    await Promise.all([invalidation, cleanup]);
+    // Serialize the server-side operation as well as publication: an older
+    // default-global logout must complete before a newer session is minted.
+    return withSessionLock(async () => {
+      if (window.localStorage.getItem(AUTH_EPOCH_KEY) !== snapshot.epoch) throw authStateError();
+      const session = await authRequest("token?grant_type=password", {
+        method: "POST", body: JSON.stringify({ email, password }),
+        signal: typeof AbortSignal !== "undefined" ? AbortSignal.timeout(10000) : undefined
+      });
+      if (window.localStorage.getItem(AUTH_EPOCH_KEY) !== snapshot.epoch) throw authStateError();
+      return storeSession(session, true, snapshot.epoch);
+    });
+  }
+
+  function definitiveRefreshRejection(error) {
+    return [401, 403].includes(error.status) || (error.status === 400 &&
+      ["refresh_token_not_found", "refresh_token_already_used", "session_not_found", "session_expired", "invalid_grant"].includes(error.code));
   }
 
   async function refreshSession() {
-    if (!authSession?.refresh_token) return storeSession(null);
-    try {
-      return storeSession(await authRequest("token?grant_type=refresh_token", { method: "POST", body: JSON.stringify({ refresh_token: authSession.refresh_token }) }));
-    } catch (error) {
-      storeSession(null);
-      // A refresh token can be revoked, rotated in another tab, or simply expire.
-      // That is a normal signed-out state, not an application error to surface on load.
-      if ([400, 401].includes(error.status)) return null;
-      throw error;
-    }
+    reconcileSession();
+    if (refreshInFlight) return refreshInFlight;
+    const snapshot = sessionSnapshot();
+    const action = async () => {
+      if (!isCurrentSession(snapshot)) return activeAccessToken() ? authSession : null;
+      if (!authSession?.refresh_token) return null;
+      const refreshToken = authSession.refresh_token;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const session = await authRequest("token?grant_type=refresh_token", {
+            method: "POST", body: JSON.stringify({ refresh_token: refreshToken }),
+            signal: AbortSignal.timeout(10000)
+          });
+          if (!isCurrentSession(snapshot)) return activeAccessToken() ? authSession : null;
+          return storeSession(session);
+        } catch (error) {
+          if (error.code === "SESSION_PERSISTENCE_UNAVAILABLE") throw error;
+          if (!isCurrentSession(snapshot)) return activeAccessToken() ? authSession : null;
+          if (definitiveRefreshRejection(error)) return storeSession(null);
+          // Transient outages retain renewable state, but never return expired access.
+          const temporary = !error.status || error.status === 408 || error.status === 429 || error.status >= 500;
+          if (!temporary || attempt === 1) throw error;
+          await new Promise(resolve => setTimeout(resolve, 250));
+          if (!isCurrentSession(snapshot)) return activeAccessToken() ? authSession : null;
+        }
+      }
+      return null;
+    };
+    const locks = window.navigator?.locks;
+    // Real browser tabs must serialize rotation. Unsupported browsers fail closed.
+    const pending = locks?.request
+      ? locks.request(SESSION_KEY + ":refresh", { mode: "exclusive", signal: AbortSignal.timeout(25000) }, action)
+      : window.navigator ? Promise.reject(new Error("Session renewal requires browser Web Locks. Please sign in again.")) : action();
+    refreshInFlight = pending;
+    try { return await pending; }
+    finally { if (refreshInFlight === pending) refreshInFlight = null; }
   }
 
   async function getSession() {
+    if (durableAuthStorage && !durableAuthHydrated) await ensureDurableAuthHydrated();
+    if (!authStorageAvailable && !pendingSessionWrite) {
+      if (!readStoredAuthState().available) throw sessionPersistenceError();
+      reconcileSession();
+    }
+    if (pendingSessionWrite) {
+      const pending = pendingSessionWrite;
+      await withSessionLock(async () => {
+        if (pendingSessionWrite === pending) await persistPendingSessionWrite();
+      });
+    }
+    reconcileSession();
+    if (!authStorageAvailable) throw sessionPersistenceError();
     if (activeAccessToken()) {
       if (!authSession?.user?.id) {
+        const snapshot = sessionSnapshot();
         const user = await authRequest("user", { accessToken: authSession.access_token });
-        storeSession({ ...authSession, user });
+        return withSessionLock(() => {
+          if (!isCurrentSession(snapshot)) return activeAccessToken() ? authSession : null;
+          return storeSession({ ...authSession, user });
+        });
       }
       return authSession;
     }
@@ -397,17 +836,27 @@
       throw error;
     }
     const restaurant = rows[0];
-    activePlatformDashboard = { userId: platform.id, restaurantId: restaurant.id, restaurantSlug: restaurant.slug, restaurantName: restaurant.name, restaurantStatus: restaurant.status };
-    return { id: platform.id, email: platform.email, ...activePlatformDashboard, role: "platform_admin" };
+    const membership = (await getMemberships()).find((entry) => entry.restaurant_id === restaurant.id && entry.restaurants?.slug === restaurant.slug);
+    if (!membership) {
+      const error = new Error("PLATFORM_RESTAURANT_ACCESS_DENIED");
+      error.code = "PLATFORM_RESTAURANT_ACCESS_DENIED";
+      throw error;
+    }
+    const related = Array.isArray(membership.restaurants) ? membership.restaurants[0] : membership.restaurants;
+    activeMembership = { restaurantId: membership.restaurant_id, restaurantSlug: related?.slug || restaurant.slug, role: membership.role };
+    activePlatformDashboard = { userId: platform.id, restaurantId: restaurant.id, restaurantSlug: restaurant.slug, restaurantName: restaurant.name, restaurantStatus: restaurant.status, role: membership.role };
+    return { id: platform.id, email: platform.email, ...activePlatformDashboard };
   }
 
   async function loadPlatformRestaurants() {
     const session = await getSession();
     if (!session) throw new Error("Master login is required.");
-    return request(
-      "restaurants?select=id,name,slug,restaurant_type,phone,address,status,is_open,created_at&order=created_at.desc",
-      { accessToken: session.access_token }
-    );
+    const [restaurants, memberships] = await Promise.all([
+      request("restaurants?select=id,name,slug,restaurant_type,phone,address,status,is_open,created_at&order=created_at.desc", { accessToken: session.access_token }),
+      getMemberships()
+    ]);
+    const accessibleRestaurantIds = new Set(memberships.map((membership) => membership.restaurant_id));
+    return restaurants.map((restaurant) => ({ ...restaurant, canOpenWorkspace: accessibleRestaurantIds.has(restaurant.id) }));
   }
 
   async function platformCreateRestaurant(profile) {
@@ -440,24 +889,28 @@
   async function sendStaffInvitation(restaurantId, input) {
     const session = await getSession();
     if (!session) throw new Error("Please sign in again.");
-    const response = await fetch(`${config.url}/functions/v1/staff-invite`, {
+    return authenticatedFetch(`${config.url}/functions/v1/staff-invite`, {
       method: "POST", headers: { apikey: config.publishableKey, Authorization: `Bearer ${session.access_token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ restaurantId, email: String(input.email || "").trim().toLowerCase(), displayName: String(input.displayName || "").trim(), role: input.role, requestId: input.requestId })
-    });
-    return parseResponse(response);
+    }, session.access_token);
   }
 
   async function verifyInvitationSession() {
     const session = await getSession();
     if (!session?.access_token) throw new Error("Please sign in to accept this invitation.");
+    const snapshot = sessionSnapshot();
     const user = await authRequest("user", { accessToken: session.access_token });
-    if (!user?.id || (session.user?.id && user.id !== session.user.id)) throw new Error("Please sign in again.");
-    return storeSession({ ...session, user });
+    return withSessionLock(async () => {
+      if (!isCurrentSession(snapshot)) throw authStateError();
+      if (!user?.id || (session.user?.id && user.id !== session.user.id)) throw new Error("Please sign in again.");
+      return storeSession({ ...session, user });
+    });
   }
 
-  async function setInvitationPassword(password) {
+  async function setInvitationPassword(password, expectedInvitation = null) {
     if (typeof password !== "string" || password.length < 8) throw new Error("Use at least 8 characters.");
     const session = await verifyInvitationSession();
+    if (expectedInvitation && (session.user.id !== expectedInvitation.userId || session._auth_epoch !== expectedInvitation.authEpoch)) throw authStateError();
     const user = await authRequest("user", { method: "PUT", accessToken: session.access_token, body: JSON.stringify({ password }) });
     if (user?.id !== session.user.id) throw new Error("Password confirmation was not received. Please sign in again.");
     return true;
@@ -489,9 +942,14 @@
   }
 
   async function signOut() {
-    const token = activeAccessToken();
-    try { if (token) await authRequest("logout", { method: "POST", accessToken: token }); }
-    finally { activeMembership = null; activePlatformDashboard = null; storeSession(null); }
+    reconcileSession();
+    const token = authSession?.access_token || pendingSessionWrite?.session?.access_token;
+    // Invalidate synchronously, before awaiting network or a refresh lock.
+    storeSession(null);
+    const cleanup = sessionCleanup;
+    await Promise.all([cleanup, token ? withSessionLock(() => authRequest("logout", {
+      method: "POST", accessToken: token, signal: AbortSignal.timeout(10000)
+    })) : null]);
   }
 
   async function issuePublicQrTableToken(restaurantId, tableId, expiresAt = null) {
@@ -538,7 +996,7 @@
     }
     const session = await getSession();
     const profile = activePlatformDashboard?.userId === session?.user?.id && activePlatformDashboard?.restaurantSlug === context.restaurantSlug
-      ? { id: session?.user?.id, email: session?.user?.email || "Master", ...activePlatformDashboard, role: "platform_admin" }
+      ? { id: session?.user?.id, email: session?.user?.email || "Master", ...activePlatformDashboard }
       : await getStaffProfile();
     const [[restaurant, tables, menuItems], qrMetadata] = await Promise.all([
       Promise.all([
@@ -636,18 +1094,48 @@
     if (!isUuid(order.idempotencyKey)) throw new Error("A valid public order idempotency key is required.");
     const items = order.items.map((item) => ({ menu_item_id: item.menuItemCloudId, quantity: item.quantity, options: (item.options || []).map((option) => ({ groupId: option.groupId, choiceId: option.choiceId })) }));
     const result = await submitPublicQrOrder(token, items, order.note, order.customerName, order.idempotencyKey);
-    return { id: result.id, number: Number(result.order_number) };
+    if (typeof result?.id !== "string" || !result.id.trim()) {
+      throw new Error("The server did not acknowledge the order. Retry this cart to confirm delivery.");
+    }
+    // A failed read after acknowledgement must never become an uncertain write.
+    let snapshot = null;
+    try { snapshot = await getPublicQrOrderStatus(token, result.id); } catch { /* Polling recovers amounts. */ }
+    return { id: result.id, number: Number(result.order_number), snapshot };
   }
 
   async function loadCustomerOrderStatus(orderId) { return getPublicQrOrderStatus(routeContext().token, orderId); }
 
-  async function loadOrders(restaurantId) {
+  async function loadOrders(restaurantId, { kitchenOnly = false } = {}) {
     const session = await getSession();
     if (!session) throw new Error("Staff login is required.");
-    return request(
-      `orders?select=id,local_id,order_number,restaurant_id,table_id,customer_name,status,note,subtotal,tax,total,payment_method,paid_at,created_at,served_at,closed_at,tables(local_id,table_name),order_items(id,menu_item_id,item_name,price,quantity,notes,options)&restaurant_id=eq.${encodeURIComponent(restaurantId)}&order=created_at.desc&limit=500`,
-      { accessToken: session.access_token }
-    );
+    if (!restaurantId) throw new Error("Restaurant context is missing.");
+    const base = `orders?select=id,local_id,order_number,restaurant_id,table_id,customer_name,status,note,subtotal,tax,total,payment_method,paid_at,created_at,served_at,closed_at,tables(local_id,table_name),order_items(id,menu_item_id,item_name,price,quantity,notes,options)&restaurant_id=eq.${encodeURIComponent(restaurantId)}`;
+    const options = { accessToken: session.access_token };
+    const verifyTenantRows = (rows) => {
+      if (!Array.isArray(rows) || rows.some((row) => !isUuid(row?.id)
+          || typeof row.restaurant_id !== "string"
+          || row.restaurant_id.toLowerCase() !== restaurantId.toLowerCase())) {
+        throw new Error("Restaurant order response could not be verified for this tenant.");
+      }
+      return rows;
+    };
+    // Kitchen-role callers need the complete operational set, not recent history.
+    // Other callers retain the existing history and financial read contracts.
+    const recent = kitchenOnly ? [] : verifyTenantRows(await request(`${base}&order=created_at.desc,id.desc&limit=500`, options));
+    const orders = new Map(recent.map((order) => [order.id, order]));
+    let cursor = "";
+    // Recent history is bounded, but every live Kitchen/Front Desk order is required.
+    // Continue until an empty page: the server may enforce a smaller page limit.
+    while (true) {
+      const page = verifyTenantRows(await request(`${base}&or=(status.in.(new,preparing,ready),and(status.eq.completed,closed_at.is.null))&order=id.asc&limit=500${cursor ? `&id=gt.${encodeURIComponent(cursor)}` : ""}`, options));
+      if (!page.length) break;
+      for (const order of page) {
+        if (!isUuid(order?.id) || (cursor && order.id <= cursor)) throw new Error("Order pagination cursor could not be verified.");
+        cursor = order.id;
+        orders.set(order.id, order);
+      }
+    }
+    return [...orders.values()].sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
   }
 
   async function loadReportRpc(name, restaurantId, range = null) {
@@ -681,14 +1169,14 @@
     });
   }
 
-  async function updateOrderStatus(orderId, status, restaurantId) {
+  async function updateOrderStatus(orderId, status, restaurantId, cancellationReason) {
     if (String(status).trim().toLowerCase() === "paid") throw new Error("Payments must be recorded through the authoritative payment service.");
     const session = await getSession();
     const tenantId = restaurantId || activeMembership?.restaurantId || activePlatformDashboard?.restaurantId;
     if (!session || !tenantId) throw new Error("Restaurant context is missing.");
     return request("rpc/update_restaurant_order_status", {
       method: "POST", accessToken: session.access_token,
-      body: JSON.stringify({ p_restaurant_id: tenantId, p_order_id: orderId, p_action: status })
+      body: JSON.stringify({ p_restaurant_id: tenantId, p_order_id: orderId, p_action: status, ...(status === "Cancelled" ? { p_cancellation_reason: cancellationReason } : {}) })
     });
   }
 
@@ -728,6 +1216,38 @@
     };
   }
 
+  async function getAuthoritativeOrderPaymentSummaries(orderIds, restaurantId) {
+    const session = await getSession();
+    const tenantId = restaurantId || activeMembership?.restaurantId || activePlatformDashboard?.restaurantId;
+    if (!session || !isUuid(tenantId)) throw new Error("Restaurant context is missing.");
+    if (!Array.isArray(orderIds) || orderIds.length < 1 || orderIds.length > 100
+        || orderIds.some((id) => !isUuid(id))
+        || new Set(orderIds.map((id) => id.toLowerCase())).size !== orderIds.length) {
+      throw new Error("Between 1 and 100 distinct order ids are required.");
+    }
+    const result = await request("rpc/get_authoritative_order_payment_summaries", {
+      method: "POST", accessToken: session.access_token, signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({ p_restaurant_id: tenantId, p_order_ids: orderIds })
+    });
+    const expected = new Set(orderIds.map((id) => id.toLowerCase()));
+    if (!Array.isArray(result) || result.length !== expected.size || result.some((entry) => {
+      if (!isUuid(entry?.restaurant_id) || entry.restaurant_id.toLowerCase() !== tenantId.toLowerCase()
+          || !isUuid(entry?.order_id) || !expected.delete(entry.order_id.toLowerCase())
+          || ![entry.total_cents, entry.paid_cents, entry.remaining_cents, entry.operation_count].every(Number.isSafeInteger)
+          || entry.total_cents < 0 || entry.paid_cents < 0 || entry.remaining_cents < 0 || entry.operation_count < 0
+          || entry.paid_cents + entry.remaining_cents !== entry.total_cents
+          || (entry.operation_count === 0) !== (entry.paid_cents === 0)
+          || entry.paid_cents < entry.operation_count
+          || entry.payment_status !== (entry.total_cents > 0 && entry.remaining_cents === 0 ? "paid" : entry.paid_cents > 0 ? "partial" : "unpaid")) return true;
+      return false;
+    }) || expected.size) {
+      throw new Error("Payment summary response could not be verified. Payment is unavailable until it can be refreshed.");
+    }
+    return result.map((entry) => ({ restaurantId: entry.restaurant_id, orderId: entry.order_id,
+      totalCents: entry.total_cents, paidCents: entry.paid_cents, remainingCents: entry.remaining_cents,
+      paymentStatus: entry.payment_status, operationCount: entry.operation_count }));
+  }
+
   async function listAuthoritativePaymentOperations(orderId = null, restaurantId) {
     const session = await getSession();
     const tenantId = restaurantId || activeMembership?.restaurantId || activePlatformDashboard?.restaurantId;
@@ -738,12 +1258,24 @@
       accessToken: session.access_token,
       body: JSON.stringify({ p_restaurant_id: tenantId, p_order_id: orderId })
     });
-    if (!Array.isArray(result) || result.some((entry) => !isUuid(entry?.id) || !isUuid(entry?.order_id)
+    // The current RPC caps its result at 1000. At that boundary completeness
+    // cannot be proven, so never hydrate a potentially understated balance.
+    if (Array.isArray(result) && result.length >= 1000) {
+      throw new Error("Payment ledger may be incomplete at the server limit. Payment is unavailable until the complete ledger can be loaded.");
+    }
+    const operationIds = new Set();
+    if (!Array.isArray(result) || result.some((entry) => {
+      if (!isUuid(entry?.id) || !isUuid(entry?.order_id)
+        || (orderId !== null && entry.order_id.toLowerCase() !== orderId.toLowerCase())
+        || operationIds.has(entry.id.toLowerCase())
         || !Number.isSafeInteger(entry?.amount_cents) || entry.amount_cents <= 0
         || !["Cash", "Card", "EFTPOS", "Other"].includes(entry?.payment_method)
         || typeof entry.payment_reference !== "string" || typeof entry.note !== "string"
         || typeof entry.recorded_at !== "string" || Number.isNaN(Date.parse(entry.recorded_at))
-        || !isUuid(entry.recorded_by))) {
+        || !isUuid(entry.recorded_by)) return true;
+      operationIds.add(entry.id.toLowerCase());
+      return false;
+    })) {
       throw new Error("Payment ledger response could not be verified. Payment is unavailable until it can be refreshed.");
     }
     return result.map((entry) => ({ id: entry.id, orderId: entry.order_id, amountCents: entry.amount_cents,
@@ -787,7 +1319,7 @@
   window.TableOrderCloud = {
     config, routeContext, request, checkConnection, loadRestaurantData, bootstrapMenu, submitOrder, loadCustomerOrderStatus,
     issuePublicQrTableToken, getPublicQrTableTokenMetadata, getPublicQrOrderContext, submitPublicQrOrder, getPublicQrOrderStatus,
-    loadOrders, updateOrderStatus, recordAuthoritativePayment, listAuthoritativePaymentOperations, updateMenuItemPhoto, updateMenuItemSoldOut, createMenuItem, deactivateMenuItem,
+    loadOrders, updateOrderStatus, recordAuthoritativePayment, getAuthoritativeOrderPaymentSummaries, listAuthoritativePaymentOperations, updateMenuItemPhoto, updateMenuItemSoldOut, createMenuItem, deactivateMenuItem,
     loadReportDashboard, loadSalesReport, loadMenuReport, loadTableReport, loadHourlyReport, loadOrderReport,
     createRestaurantTable, updateRestaurantTable, deactivateRestaurantTable, updateRestaurantProfile,
     requestPasswordRecovery, getPasswordRecoveryCooldown, consumePasswordRecovery, updatePassword, signUp, signInWithPassword, consumeAuthRedirect, getSession, getMemberships, getStaffProfile, getPlatformProfile, getPlatformDashboardProfile, signOut,

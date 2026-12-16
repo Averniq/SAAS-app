@@ -1,39 +1,18 @@
 #!/usr/bin/env node
 
-import { readFileSync, existsSync } from "node:fs";
-import { resolve } from "node:path";
 import process from "node:process";
+import { fetchLocalSupabase, requireLoopbackSupabaseUrl } from "./local-supabase-target.mjs";
+import { isServiceCredential } from "./supabase-origin.mjs";
 
-globalThis.window = {};
-await import("../supabase-config.js");
-
-const config = globalThis.window.TABLEORDER_SUPABASE;
-
-if (!config?.url || !config?.publishableKey) {
-  throw new Error("Missing Supabase URL or publishable key in supabase-config.js.");
-}
-
-function loadDotEnvLocal() {
-  const envPath = resolve(process.cwd(), ".env.local");
-  if (!existsSync(envPath)) return;
-  const contents = readFileSync(envPath, "utf8");
-  for (const rawLine of contents.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const match = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-    if (!match) continue;
-    const [, key, rawValue] = match;
-    if (process.env[key]) continue;
-    process.env[key] = rawValue.replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1");
-  }
-}
-
-loadDotEnvLocal();
+const supabaseUrl = requireLoopbackSupabaseUrl(process.env.AVENIQ_SUPABASE_URL);
 
 const serviceKey = process.env.AVENIQ_SUPABASE_SERVICE_ROLE_KEY;
 
 if (!serviceKey) {
-  throw new Error("Missing AVENIQ_SUPABASE_SERVICE_ROLE_KEY. Put it in .env.local or the current shell.");
+  throw new Error("AVENIQ_SUPABASE_SERVICE_ROLE_KEY is required in the current shell.");
+}
+if (!isServiceCredential(serviceKey)) {
+  throw new Error("AVENIQ_SUPABASE_SERVICE_ROLE_KEY must be a service credential.");
 }
 
 const restaurantSlug = process.env.AVENIQ_TEST_RESTAURANT_SLUG || "demo";
@@ -85,7 +64,7 @@ function serviceHeaders(extra = {}) {
 }
 
 async function request(path, options = {}) {
-  const response = await fetch(`${config.url}${path}`, {
+  const response = await fetchLocalSupabase(`${supabaseUrl}${path}`, {
     ...options,
     headers: serviceHeaders(options.headers || {})
   });
