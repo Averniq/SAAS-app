@@ -2545,12 +2545,11 @@ async function updateOrderStatus(orderId, status) {
   const previousServedAt = order.servedAt;
   order.status = status;
   if (status === "Served") order.servedAt = new Date().toISOString();
-  saveState();
-  render();
-
-  if (!order.cloudId) return;
-  kitchenStatusUpdateIds.add(orderId);
+  if (order.cloudId) kitchenStatusUpdateIds.add(orderId);
   try {
+    saveState();
+    render();
+    if (!order.cloudId) return;
     await window.TableOrderCloud.updateOrderStatus(order.cloudId, status, undefined, cancellationReason);
     lastCloudSyncAt = new Date();
     setCloudSyncStatus("live", "Live", cloudSyncSummary());
@@ -2564,8 +2563,7 @@ async function updateOrderStatus(orderId, status) {
     showOrderToast(`Status was not updated: ${error.message}`, "warning");
     await syncCloudOrders({ notify: false });
   } finally {
-    kitchenStatusUpdateIds.delete(orderId);
-    renderKitchen();
+    if (kitchenStatusUpdateIds.delete(orderId)) renderKitchen();
   }
 }
 
