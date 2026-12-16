@@ -1,3 +1,4 @@
+import { installPaymentSummaryMock } from './payment-summary-fixture.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -8,7 +9,7 @@ const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
 const section = (start, end) => { const i = source.indexOf(start); const j = source.indexOf(end, i); assert.ok(i >= 0 && j > i); return source.slice(i, j); };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const clone = value => JSON.parse(JSON.stringify(value));
-const row = id => ({ cloudId: id, id, tableId: 'table-a', status: 'New', items: [{ price: 10, quantity: 1 }], createdAt: '2026-09-17' });
+const row = id => ({ cloudId: id, id, tableId: 'table-a', status: 'New', total: 10, items: [{ price: 10, quantity: 1 }], createdAt: '2026-09-17' });
 const paid = () => ({ paymentId: randomUUID(), paymentStatus: 'paid', amountCents: 1000, paidCents: 1000, remainingCents: 0 });
 const ledgerOperation = (amountCents = 1000, orderId = 'order-a') => ({ id: randomUUID(), orderId, amountCents, paymentMethod: 'Card', reference: '', note: '', recordedAt: '2026-09-23T00:00:00Z', recordedBy: 'user-a' });
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
@@ -18,7 +19,7 @@ function page(storage = new Map(), restaurantId = 'tenant-a') {
     APP_ROUTE: { area: 'frontdesk', restaurantSlug: restaurantId }, MENU_VERSION: 1, defaultRestaurant: {},
     isAuthenticatedDashboardRoute: () => true, isCanonicalPublicOrderRoute: () => false,
     selectedTableId: '', selectedFrontTableId: '', localStorage: { getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) }, STORAGE_KEY: 'app-state',
-    paymentFinancialContext: null, staffUser: null, onboardingRestaurant: null,
+    paymentFinancialContext: null, staffUser: null, onboardingRestaurant: null, qrSessionGeneration: 0,
     paymentSubmissionInProgress: false, paymentSubmissionGeneration: 0,
     cloudSyncTimer: null, cloudSyncBusy: false, cloudSyncInitialized: false, knownCloudOrderIds: new Set(), lastCloudSyncAt: null, soundEnabled: false,
     createPublicOrderIdempotencyKey: randomUUID, orderTotal: o => o.items.reduce((sum, item) => sum + item.price * item.quantity, 0),
@@ -41,6 +42,7 @@ function page(storage = new Map(), restaurantId = 'tenant-a') {
   c.window.TableOrderCloud.loadOrders = async () => [row('order-a')];
   c.selectedFrontTableId = 'table-a';
   c.window.TableOrderCloud.listAuthoritativePaymentOperations = async () => [];
+  installPaymentSummaryMock(c, () => c.window.TableOrderCloud.loadOrders());
   return { c, storage, profile };
 }
 test('actual dashboard initializer and owner-session bootstrap restore persisted UUID after catalogue save', async () => {
@@ -182,4 +184,43 @@ test('confirmed partial UUID does not clear a distinct subsequent ambiguous atte
   assert.notEqual(pendingKey, confirmedKey); await c.syncCloudOrders();
   assert.equal(c.getState().orders[0].paymentAttempt.idempotencyKey, pendingKey);
   assert.equal(c.getState().orders[0].paymentAttempt.amountCents, 500);
+});
+
+test('paid summary with unresolved UUID survives repeated sync and real dashboard reload', async () => {
+  const { c, storage } = page(); await c.continueOwnerSession(); await tick();
+  let sent;
+  c.window.TableOrderCloud.recordAuthoritativePayment = async (_, attempt) => {
+    sent = clone(attempt);
+    c.window.TableOrderCloud.listAuthoritativePaymentOperations = async () => [ledgerOperation()];
+    throw new Error('response lost after commit');
+  };
+  await c.markOrdersPaid(c.getState().orders); await tick();
+  assert.equal(c.getState().orders[0].confirmedPayment.paymentStatus, 'paid');
+  assert.equal(c.getState().orders[0].paymentAttempt.idempotencyKey, sent.idempotencyKey);
+  assert.equal(await c.syncCloudOrders(), true, 'same persisted pending UUID must survive next operational publication');
+  assert.equal(c.getState().orders[0].paymentAttempt.idempotencyKey, sent.idempotencyKey);
+  const { c: reloaded } = page(storage);
+  reloaded.window.TableOrderCloud.listAuthoritativePaymentOperations = async () => [ledgerOperation()];
+  await reloaded.continueOwnerSession(); await tick();
+  assert.equal(reloaded.getState().orders.length, 1);
+  assert.equal(reloaded.getState().orders[0].confirmedPayment.paymentStatus, 'paid');
+  assert.equal(reloaded.getState().orders[0].paymentAttempt.idempotencyKey, sent.idempotencyKey);
+  let replay;
+  reloaded.window.TableOrderCloud.recordAuthoritativePayment = async (_, attempt) => { replay = clone(attempt); return { ...paid(), idempotentReplay: true }; };
+  await reloaded.markOrdersPaid(reloaded.getState().orders); await tick();
+  assert.deepEqual(replay, sent);
+  assert.equal(reloaded.getState().orders[0].paymentAttempt, undefined);
+});
+
+test('paid persisted proof rejects a new or different pending UUID', async () => {
+  for (const storedPending of [false, true]) {
+    const { c, storage } = page(); await c.continueOwnerSession(); await tick();
+    const attempt = { idempotencyKey: randomUUID(), amountCents: 1000, method: 'Card', reference: '', note: '' };
+    storage.set('aveniq-payment-financial-v1:tenant-a', JSON.stringify({ restaurantId: 'tenant-a', records: {
+      'order-a': { confirmedPayment: paid(), ...(storedPending ? { paymentAttempt: attempt } : {}) }
+    } }));
+    const order = c.getState().orders[0];
+    order.paymentAttempt = { ...attempt, idempotencyKey: randomUUID() };
+    assert.throws(() => c.persistPaymentFinancialState(), /Another payment attempt or confirmed payment/);
+  }
 });

@@ -328,6 +328,7 @@ let importPreviewItems = [];
 let staffUser = null;
 let publicQrTokenMetadataAvailability = "unavailable";
 let pendingStaffView = "";
+let staffLogoutPending = false;
 let cloudSyncTimer = null;
 let cloudSyncBusy = false;
 let cloudSyncInitialized = false;
@@ -692,6 +693,12 @@ function normalizeCart() {
 }
 
 function cartEntries() {
+  if (isCanonicalPublicOrderRoute() && state.publicOrderPendingSubmission) {
+    return state.publicOrderPendingSubmission.items.map((item, index) => ({
+      lineId: `pending-${index}`, item: { id: item.itemId, name: item.name, price: item.basePrice },
+      quantity: item.quantity, options: item.options || [], unitPrice: item.price
+    }));
+  }
   normalizeCart();
   return state.cart
     .map((line) => {
@@ -713,6 +720,7 @@ function cartSubtotal() {
 }
 
 function cartTax() {
+  if (isCanonicalPublicOrderRoute() && state.publicOrderPendingSubmission) return state.publicOrderPendingSubmission.tax;
   return taxIncludedIn(cartSubtotal());
 }
 
@@ -721,6 +729,11 @@ function cartTotal() {
 }
 
 function addToCart(itemId, options = []) {
+  if (isCanonicalPublicOrderRoute() && !publicOrderDraftRestored) {
+    if (!restorePublicOrderDraft()) return;
+    renderCart();
+  }
+  if (isCanonicalPublicOrderRoute() && (state.publicOrderPendingSubmission || publicOrderSubmissionInProgress)) return;
   normalizeCart();
   lastConfirmedOrderId = "";
   const signature = optionSignature(itemId, options);
@@ -746,11 +759,12 @@ function addToCart(itemId, options = []) {
 function openOrdersForTable(tableId) {
   return state.orders.filter((order) => order.tableId === tableId
     && order.status !== "Cancelled"
-    && order.confirmedPayment?.paymentStatus !== "paid");
+    && (order.confirmedPayment?.paymentStatus !== "paid" || order.paymentAttempt));
 }
 
 function tableTotal(tableId) {
-  return openOrdersForTable(tableId).reduce((sum, order) => sum + orderTotal(order), 0);
+  return openOrdersForTable(tableId).reduce((sum, order) => sum + (order.authoritativePaymentSummary && !order.financialSyncUnavailable
+    ? order.authoritativePaymentSummary.totalCents / 100 : orderTotal(order)), 0);
 }
 
 function orderLineTotal(order) {
@@ -770,7 +784,8 @@ function orderTotal(order) {
 }
 
 function paymentAmountCents(order) {
-  const amountCents = order.confirmedPayment
+  if (order.financialSyncUnavailable) throw new Error("Authoritative payment balance is unavailable. Refresh before recording payment.");
+  const amountCents = order.authoritativePaymentSummary ? order.authoritativePaymentSummary.remainingCents : order.confirmedPayment
     ? order.confirmedPayment.remainingCents
     : Math.round(((Number.isFinite(Number(order.total)) && Number(order.total) > 0 ? Number(order.total) : orderTotal(order)) + Number.EPSILON) * 100);
   if (!Number.isSafeInteger(amountCents) || amountCents <= 0) throw new Error("The order total is not a valid payment amount.");
@@ -848,8 +863,10 @@ function persistPaymentFinancialState() {
       const serialized = JSON.stringify(record);
       if (context.persisted[order.cloudId] === serialized) continue;
       const stored = records[order.cloudId];
+      // A paid aggregate with an existing ambiguous UUID still permits that
+      // exact replay. A new UUID against paid proof remains blocked.
       if (order.paymentAttempt && ((stored?.paymentAttempt && stored.paymentAttempt.idempotencyKey !== order.paymentAttempt.idempotencyKey)
-        || stored?.confirmedPayment?.paymentStatus === "paid")) {
+        || (stored?.confirmedPayment?.paymentStatus === "paid" && !stored?.paymentAttempt))) {
         throw new Error("Another payment attempt or confirmed payment exists for this order. Reload before continuing.");
       }
       records[order.cloudId] = record;
@@ -867,6 +884,29 @@ function restoreOrderFinancialState(order, context) {
   if (!record) return;
   context.persisted[order.cloudId] = JSON.stringify(record);
   if (record.paymentAttempt) order.paymentAttempt = record.paymentAttempt;
+}
+
+function applyAuthoritativePaymentSummaries(cloudOrders, summaries, context) {
+  const byOrder = new Map(summaries.map((summary) => [summary.orderId, summary]));
+  cloudOrders.forEach((order) => {
+    const summary = byOrder.get(order.cloudId);
+    if (!summary || summary.restaurantId !== context.restaurantId) throw new Error("Authoritative payment summary is missing.");
+    order.authoritativePaymentSummary = summary;
+    // Aggregate balances cannot identify or retire an ambiguous payment UUID.
+    if (summary.paidCents > 0) {
+      order.confirmedPayment = { paidCents: summary.paidCents, remainingCents: summary.remainingCents,
+        paymentStatus: summary.paymentStatus };
+    } else {
+      delete order.confirmedPayment;
+      order.payment = null;
+      const record = context.records[order.cloudId];
+      if (record?.confirmedPayment) {
+        delete record.confirmedPayment;
+        if (Object.keys(record).length) context.persisted[order.cloudId] = JSON.stringify(record);
+        else { delete context.records[order.cloudId]; delete context.persisted[order.cloudId]; }
+      }
+    }
+  });
 }
 
 function applyAuthoritativePaymentOperations(cloudOrders, operations, context) {
@@ -915,12 +955,12 @@ function publicOrderTrackingStorageKey() {
   return `${PUBLIC_ORDER_DRAFT_STORAGE_PREFIX}tracking:${lockedTableToken}`;
 }
 
-function persistPublicOrderTracking() {
+function persistPublicOrderTracking(trackedOrders = state.orders) {
   if (!isCanonicalPublicOrderRoute()) return;
-  const orders = state.orders.filter((order) => order.customerTracked && order.cloudId).slice(0, 5).map((order) => ({
+  const orders = trackedOrders.filter((order) => order.customerTracked && order.cloudId).slice(0, 5).map((order) => ({
     id: order.id, cloudId: order.cloudId, number: order.number, tableId: order.tableId,
     status: order.status, createdAt: order.createdAt, createdLabel: order.createdLabel,
-    total: order.total, cloudStatus: "synced", customerTracked: true
+    total: order.total, items: order.items, customerAmountsPending: order.customerAmountsPending, cloudStatus: "synced", customerTracked: true
   }));
   if (orders.length) sessionStorage.setItem(publicOrderTrackingStorageKey(), JSON.stringify(orders));
   else sessionStorage.removeItem(publicOrderTrackingStorageKey());
@@ -928,11 +968,12 @@ function persistPublicOrderTracking() {
 
 function restorePublicOrderTracking() {
   if (!isCanonicalPublicOrderRoute()) return;
+  const raw = sessionStorage.getItem(publicOrderTrackingStorageKey());
   try {
-    const orders = JSON.parse(sessionStorage.getItem(publicOrderTrackingStorageKey()) || "[]");
+    const orders = JSON.parse(raw || "[]");
     if (!Array.isArray(orders)) return;
-    state.orders = orders.filter((order) => order && order.cloudId && order.customerTracked).map((order) => ({ ...order, items: [] }));
-  } catch { sessionStorage.removeItem(publicOrderTrackingStorageKey()); }
+    state.orders = orders.filter((order) => order && order.cloudId && order.customerTracked).map((order) => ({ ...order, items: order.items || [], customerAmountsPending: true }));
+  } catch { /* A malformed tracking list must not hide a separate, valid pending draft. */ }
 }
 
 function createPublicOrderIdempotencyKey() {
@@ -953,32 +994,54 @@ function publicOrderDraftNote() {
 }
 
 function persistPublicOrderDraft() {
-  if (!isCanonicalPublicOrderRoute()) return;
+  if (!isCanonicalPublicOrderRoute() || !publicOrderDraftRestored) return;
   if (!state.cart.length) {
     sessionStorage.removeItem(publicOrderDraftStorageKey());
     return;
   }
   if (!isValidPublicOrderIdempotencyKey(publicOrderIdempotencyKey)) publicOrderIdempotencyKey = createPublicOrderIdempotencyKey();
-  sessionStorage.setItem(publicOrderDraftStorageKey(), JSON.stringify({ cart: state.cart, note: publicOrderDraftNote(), idempotencyKey: publicOrderIdempotencyKey }));
+  sessionStorage.setItem(publicOrderDraftStorageKey(), JSON.stringify({ cart: state.cart, note: publicOrderDraftNote(), idempotencyKey: publicOrderIdempotencyKey,
+    pendingSubmission: state.publicOrderPendingSubmission }));
 }
 
 function restorePublicOrderDraft() {
-  if (!isCanonicalPublicOrderRoute() || publicOrderDraftRestored) return;
-  publicOrderDraftRestored = true;
-  restorePublicOrderTracking();
+  if (!isCanonicalPublicOrderRoute() || publicOrderDraftRestored) return true;
+  let raw;
   try {
-    const draft = JSON.parse(sessionStorage.getItem(publicOrderDraftStorageKey()) || "null");
-    if (!draft || !Array.isArray(draft.cart)) return;
-    state.cart = draft.cart;
-    const noteInput = document.getElementById("orderNote");
-    if (noteInput) noteInput.value = String(draft.note || "");
-    publicOrderIdempotencyKey = draft.idempotencyKey;
-    if (!state.cart.length) return;
-    if (!isValidPublicOrderIdempotencyKey(publicOrderIdempotencyKey)) publicOrderIdempotencyKey = createPublicOrderIdempotencyKey();
-    persistPublicOrderDraft();
+    raw = sessionStorage.getItem(publicOrderDraftStorageKey());
+    restorePublicOrderTracking();
   } catch {
-    // A corrupt customer draft must not prevent the canonical token page from loading.
+    showOrderToast("This browser could not read your saved order. Allow storage and reload this tab before placing another order.", "warning");
+    return false;
   }
+  let draft;
+  try {
+    draft = JSON.parse(raw);
+  } catch { /* Handle malformed and unsupported drafts below. */ }
+  const pending = draft?.pendingSubmission;
+  const validCart = Array.isArray(draft?.cart) && draft.cart.every(line => line && typeof line === "object");
+  if ((raw !== null && !validCart) || (pending && (!draft.cart.length || !isValidPublicOrderIdempotencyKey(pending.idempotencyKey)
+      || pending.idempotencyKey !== draft.idempotencyKey || !Array.isArray(pending.items) || !pending.items.length
+      || !pending.items.every(item => item && typeof item === "object")))) {
+    showOrderToast("This browser could not recover the original order request. Ask staff to check whether it arrived before ordering again.", "warning");
+    return false;
+  }
+  publicOrderDraftRestored = true;
+  if (raw === null) return true;
+  state.cart = draft.cart;
+  const noteInput = document.getElementById("orderNote");
+  if (noteInput) noteInput.value = String(draft.note || "");
+  publicOrderIdempotencyKey = draft.idempotencyKey;
+  if (pending) {
+    state.publicOrderPendingSubmission = pending;
+    if (noteInput) noteInput.value = String(pending.note || "");
+  }
+  if (state.cart.length && !isValidPublicOrderIdempotencyKey(publicOrderIdempotencyKey)) {
+    publicOrderIdempotencyKey = createPublicOrderIdempotencyKey();
+    // Submission verifies persistence again before it sends this legacy draft.
+    try { persistPublicOrderDraft(); } catch { /* Keep the cart and its key in memory. */ }
+  }
+  return true;
 }
 
 function clearPublicOrderDraft() {
@@ -1511,7 +1574,7 @@ function showOrderSuccessModal(order) {
       <div class="success-mark">OK</div>
       <p class="eyebrow">Sent to kitchen</p>
       <h2 id="orderSuccessTitle">Order #${escapeHtml(order.number)}</h2>
-      <p class="muted">${escapeHtml(table?.name || "Table")} - ${itemCount} item${itemCount === 1 ? "" : "s"} - ${money(orderTotal(order))}</p>
+      <p class="muted">${escapeHtml(table?.name || "Table")} - ${itemCount} item${itemCount === 1 ? "" : "s"} - ${customerOrderAmount(order)}</p>
       <div class="order-success-actions">
         <button class="submit-button" id="viewOrderStatus" type="button">View order status</button>
         <button class="ghost-button" id="orderSuccessOk" type="button">Continue ordering</button>
@@ -1612,17 +1675,20 @@ async function syncCloudOrders({ notify = true, allowDuringPayment = false, paym
   const paymentContext = paymentFinancialContext;
   if (!paymentContextIsCurrent(paymentContext)) return false;
   const paymentGeneration = paymentSubmissionGeneration;
+  const syncRevision = paymentContext.syncRevision = (paymentContext.syncRevision || 0) + 1;
   cloudSyncBusy = true;
   setCloudSyncStatus("syncing", "Syncing");
 
   try {
-    const rows = await window.TableOrderCloud.loadOrders(paymentContext.restaurantId);
+    const rows = await window.TableOrderCloud.loadOrders(paymentContext.restaurantId, { kitchenOnly: staffUser.role === "kitchen" });
     // Discard reads started before a payment; they may contain pre-payment state.
     if (!paymentContextIsCurrent(paymentContext) || (!allowDuringPayment && paymentSubmissionInProgress) || paymentGeneration !== paymentSubmissionGeneration) return false;
-    const cloudOrders = rows.filter((row) => !row.restaurant_id || row.restaurant_id === paymentContext.restaurantId).map(cloudOrderToLocal);
+    // Operational rows alone never prove a current balance, including on a
+    // table rendered before its first financial refresh completes.
+    const cloudOrders = rows.map((row) => ({ ...cloudOrderToLocal(row), financialSyncUnavailable: true }));
     // Hydrate the active Front Desk table, unresolved retries, and explicit
-    // payment targets. A per-order RPC read is complete, so confirmation state
-    // never relies on a capped restaurant-wide ledger snapshot.
+    // payment targets. Failed summaries must block payment without discarding
+    // independently verified Kitchen and Front Desk operational updates.
     const requestedPaymentOrderIds = paymentOrderIds instanceof Set
       ? paymentOrderIds
       : new Set(Array.isArray(paymentOrderIds) ? paymentOrderIds : []);
@@ -1631,12 +1697,8 @@ async function syncCloudOrders({ notify = true, allowDuringPayment = false, paym
         || order.tableId === selectedFrontTableId
         || paymentContext.records[order.cloudId]?.paymentAttempt)
       : [];
-    const operationGroups = await Promise.all(paymentOrders.map((order) =>
-      window.TableOrderCloud.listAuthoritativePaymentOperations(order.cloudId, paymentContext.restaurantId)));
-    // A session switch or payment may happen while the ledger requests are in
-    // flight. Never apply those stale results to the new financial context.
-    if (!paymentContextIsCurrent(paymentContext) || (!allowDuringPayment && paymentSubmissionInProgress) || paymentGeneration !== paymentSubmissionGeneration) return false;
-    const operations = operationGroups.flat();
+    const paymentBatches = [];
+    for (let offset = 0; offset < paymentOrders.length; offset += 100) paymentBatches.push(paymentOrders.slice(offset, offset + 100));
     const previousByCloudId = new Map(state.orders.filter((order) => order.cloudId).map((order) => [order.cloudId, order]));
     const trackedByCloudId = new Set(state.orders.filter((order) => order.customerTracked && order.cloudId).map((order) => order.cloudId));
     cloudOrders.forEach((order) => {
@@ -1646,7 +1708,7 @@ async function syncCloudOrders({ notify = true, allowDuringPayment = false, paym
       if (previous?.paymentAttempt) {
         order.paymentAttempt = previous.paymentAttempt;
         // A method/timestamp projection does not confirm this UUID. Allow replay.
-        order.status = previous.status;
+        if (order.status === "Paid") order.status = previous.status;
       }
       if (previous?.confirmedPayment) {
         // A failed persistence write may leave the just-confirmed UUID on disk.
@@ -1656,7 +1718,6 @@ async function syncCloudOrders({ notify = true, allowDuringPayment = false, paym
         }
       }
     });
-    applyAuthoritativePaymentOperations(paymentOrders, operations, paymentContext);
     const cloudIds = new Set(cloudOrders.map((order) => order.cloudId));
     const localOnlyOrders = state.orders.filter((order) => {
       if (order.paymentAttempt || order.confirmedPayment) {
@@ -1677,7 +1738,9 @@ async function syncCloudOrders({ notify = true, allowDuringPayment = false, paym
     renderKitchen();
     renderFrontDesk();
     renderReports();
-    setCloudSyncStatus("live", "Live", cloudSyncSummary());
+    setCloudSyncStatus(paymentBatches.length ? "warning" : "live",
+      paymentBatches.length ? "Orders live · verifying payments" : "Live",
+      paymentBatches.length ? "Orders updated. Payment actions remain blocked until balances can be verified." : cloudSyncSummary());
 
     if (notify && newOrders.length) {
       showKitchenNewOrderAlert(newOrders);
@@ -1685,14 +1748,55 @@ async function syncCloudOrders({ notify = true, allowDuringPayment = false, paym
         playKitchenChime().catch(() => setSoundEnabled(false));
       }
     }
-    return true;
+    // Financial transport must never hold the operational polling fence.
+    // Share pending batch reads across polls instead of issuing duplicates.
+    cloudSyncBusy = false;
+    const summaryRequests = paymentContext.summaryRequests ||= new Map();
+    const summaryGroups = await Promise.allSettled(paymentBatches.map((batch) => {
+      const ids = batch.map((order) => order.cloudId).sort();
+      const key = `${paymentGeneration}:${ids.join(",")}`;
+      if (!summaryRequests.has(key)) {
+        const pending = Promise.resolve().then(() =>
+          window.TableOrderCloud.getAuthoritativeOrderPaymentSummaries(ids, paymentContext.restaurantId))
+          .finally(() => { summaryRequests.delete(key); });
+        summaryRequests.set(key, pending);
+      }
+      return summaryRequests.get(key);
+    }));
+    // A newer operational poll, payment or session owns the state now.
+    if (!paymentContextIsCurrent(paymentContext) || paymentContext.syncRevision !== syncRevision
+        || (!allowDuringPayment && paymentSubmissionInProgress) || paymentGeneration !== paymentSubmissionGeneration) return false;
+    let financialSyncFailed = false;
+    paymentBatches.forEach((batch, index) => {
+      const result = summaryGroups[index];
+      try {
+        if (result.status === "rejected") throw result.reason;
+        applyAuthoritativePaymentSummaries(batch, result.value, paymentContext);
+        batch.forEach((order) => { order.financialSyncUnavailable = false; });
+      } catch (error) {
+        financialSyncFailed = true;
+        batch.forEach((order) => {
+          order.financialSyncUnavailable = true;
+          order.payment = null;
+          delete order.confirmedPayment;
+          delete order.authoritativePaymentSummary;
+        });
+        console.warn("Payment balance refresh paused:", error.message);
+      }
+    });
+    saveState();
+    renderFrontDesk();
+    setCloudSyncStatus(financialSyncFailed ? "warning" : "live",
+      financialSyncFailed ? "Orders live · payment sync unavailable" : "Live",
+      financialSyncFailed ? "Orders updated. Payment actions remain blocked until balances can be verified." : cloudSyncSummary());
+    return !financialSyncFailed;
   } catch (error) {
     if (!paymentContextIsCurrent(paymentContext)) return false;
     setCloudSyncStatus("offline", "Offline", `Sync failed · ${error.message}`);
     console.warn("Cloud order sync paused:", error.message);
     return false;
   } finally {
-    if (paymentContextIsCurrent(paymentContext)) cloudSyncBusy = false;
+    if (paymentContextIsCurrent(paymentContext) && paymentContext.syncRevision === syncRevision) cloudSyncBusy = false;
   }
 }
 
@@ -1752,27 +1856,48 @@ async function handleStaffLogin(event) {
 }
 
 async function handleStaffLogout() {
+  if (staffLogoutPending) return;
   if ((pendingQrExport || qrIssuanceBusy) && !window.confirm("Leave before saving your QR package? Unsaved original links cannot be retrieved after leaving this session.")) return;
+  const dashboardLogout = isAuthenticatedDashboardRoute();
   stopCloudOrderSync();
   clearIssuedQrSessionState();
-  await window.TableOrderCloud.signOut().catch(() => {});
   staffUser = null;
+  platformUser = null;
+  platformRestaurants = [];
+  onboardingRestaurant = null;
+  onboardingMenuItems = [];
   pendingStaffView = "";
   renderStaffSession();
   setView("customer");
+  staffLogoutPending = true;
+  let generation;
+  try {
+    const logout = window.TableOrderCloud.signOut().catch(() => {});
+    generation = qrSessionGeneration;
+    await logout;
+  } finally { staffLogoutPending = false; }
+  if (!dashboardLogout || generation !== qrSessionGeneration) return;
+  const session = await window.TableOrderCloud.getSession().catch(() => undefined);
+  if (session === null && generation === qrSessionGeneration) window.location.replace("/login");
 }
 
 async function initializeStaffAuth() {
   if (!window.TableOrderCloud?.getStaffProfile) return;
+  const generation = qrSessionGeneration;
+  const initialPath = window.location?.pathname;
   try {
-    staffUser = await window.TableOrderCloud.getStaffProfile();
+    const profile = await window.TableOrderCloud.getStaffProfile();
+    if (generation !== qrSessionGeneration) return;
+    staffUser = profile;
   } catch (error) {
+    if (generation !== qrSessionGeneration) return;
     staffUser = null;
     console.warn("Staff access could not be initialized:", error.message);
   }
   renderStaffSession();
   if (staffUser) {
     startCloudOrderSync();
+    if (window.location?.pathname !== initialPath) return;
     if (APP_ROUTE.area === "kitchen") setView("kitchen", { updateUrl: false });
     else if (["dashboard", "frontdesk", "reports", "setup"].includes(APP_ROUTE.area)) setView(APP_ROUTE.area === "dashboard" ? "setup" : APP_ROUTE.area, { updateUrl: false });
   }
@@ -1819,7 +1944,7 @@ function renderTablePicker() {
     const lockedTable = applyLockedTableSelection();
     picker.classList.add("hidden");
     picker.disabled = true;
-    document.getElementById("customerTableName").textContent = lockedTable ? lockedTable.name : "Loading table...";
+    document.getElementById("customerTableName").textContent = lockedTable ? lockedTable.name : (state.tableLoadError || "Loading table...");
     return;
   }
 
@@ -1937,7 +2062,13 @@ function renderCart() {
   const list = document.getElementById("cartList");
   const profile = restaurant();
   const entries = cartEntries();
-  if (!entries.length) {
+  const awaitingDraft = isCanonicalPublicOrderRoute() && !publicOrderDraftRestored;
+  const cartLocked = awaitingDraft || (isCanonicalPublicOrderRoute() && Boolean(state.publicOrderPendingSubmission || publicOrderSubmissionInProgress));
+  const pendingMessage = state.publicOrderPendingSubmission
+    ? '<p class="muted" role="status">Waiting to confirm your original order. Retry confirmation before changing the cart or placing another order.</p>' : '';
+  if (awaitingDraft && profile.cloudId) {
+    list.innerHTML = '<p class="empty-state" role="status">Your saved cart is unavailable. Allow browser storage and reload this tab. Ask staff if you already tried to order.</p>';
+  } else if (!entries.length) {
     list.innerHTML = `<div class="empty-state">Cart is empty.</div>`;
   } else {
     list.innerHTML = entries
@@ -1950,25 +2081,29 @@ function renderCart() {
               <p class="muted">${money(unitPrice)} each</p>
             </div>
             <div class="qty-controls" aria-label="Quantity controls">
-              <button data-dec="${lineId}">-</button>
+              <button data-dec="${lineId}" ${cartLocked ? "disabled" : ""}>-</button>
               <span>${quantity}</span>
-              <button data-inc="${lineId}">+</button>
+              <button data-inc="${lineId}" ${cartLocked ? "disabled" : ""}>+</button>
             </div>
           </div>
         `
       )
       .join("");
   }
+  if (pendingMessage) list.innerHTML = pendingMessage + list.innerHTML;
 
   document.getElementById("cartSubtotal").textContent = money(cartSubtotal());
   document.getElementById("cartGst").textContent = money(cartTax());
   document.getElementById("cartTotal").textContent = money(cartTotal());
-  document.getElementById("submitOrder").disabled = !profile.isOpen || !entries.length;
-  document.getElementById("submitOrder").textContent = profile.isOpen ? "Review Order" : "Ordering Closed";
+  document.getElementById("clearCart").disabled = cartLocked;
+  document.getElementById("orderNote").readOnly = cartLocked;
+  document.getElementById("submitOrder").disabled = awaitingDraft || publicOrderSubmissionInProgress || (!profile.isOpen && !state.publicOrderPendingSubmission) || !entries.length;
+  document.getElementById("submitOrder").textContent = state.publicOrderPendingSubmission ? "Retry order confirmation" : state.tableLoadError ? "Ordering unavailable" : profile.isOpen ? "Review Order" : "Ordering Closed";
   renderMobileCustomerControls(entries);
   renderOrderConfirmation();
   list.querySelectorAll("[data-inc]").forEach((button) => {
     button.addEventListener("click", () => {
+      if (isCanonicalPublicOrderRoute() && (state.publicOrderPendingSubmission || publicOrderSubmissionInProgress)) return;
       normalizeCart();
       lastConfirmedOrderId = "";
       const line = state.cart.find((entry) => entry.id === button.dataset.inc);
@@ -1979,6 +2114,7 @@ function renderCart() {
   });
   list.querySelectorAll("[data-dec]").forEach((button) => {
     button.addEventListener("click", () => {
+      if (isCanonicalPublicOrderRoute() && (state.publicOrderPendingSubmission || publicOrderSubmissionInProgress)) return;
       normalizeCart();
       lastConfirmedOrderId = "";
       const line = state.cart.find((entry) => entry.id === button.dataset.dec);
@@ -2007,7 +2143,7 @@ function renderOrderConfirmation() {
     <div>
       <p class="eyebrow">Order confirmed</p>
       <h3>Order #${escapeHtml(order.number)}</h3>
-      <p class="muted">${escapeHtml(table?.name || "Table")} - ${itemCount} item${itemCount === 1 ? "" : "s"} - ${money(orderTotal(order))}</p>
+      <p class="muted">${escapeHtml(table?.name || "Table")} - ${itemCount} item${itemCount === 1 ? "" : "s"} - ${customerOrderAmount(order)}</p>
     </div>
     <button class="primary-button" id="trackConfirmedOrder" type="button">View order status</button>
     <button class="ghost-button" id="continueOrdering" type="button">OK / Continue ordering</button>
@@ -2022,7 +2158,9 @@ function renderOrderConfirmation() {
 }
 
 function closeReviewOrder() {
-  document.getElementById("reviewOrderModal").classList.add("hidden");
+  const dialog = document.getElementById("reviewOrderModal");
+  dialog.close();
+  dialog.classList.add("hidden");
 }
 
 function renderReviewOrder(entries, note) {
@@ -2045,12 +2183,18 @@ function renderReviewOrder(entries, note) {
 }
 
 function openReviewOrder() {
-  if (!restaurant().isOpen) return;
+  if (!isCanonicalPublicOrderRoute()) {
+    showOrderToast("Scan the current table QR code to order. Ask staff for a valid QR code; your cart has been kept.", "warning");
+    return;
+  }
+  if (!restaurant().isOpen && !state.publicOrderPendingSubmission) return;
   const entries = cartEntries();
   if (!entries.length) return;
-  const note = document.getElementById("orderNote").value.trim();
+  const note = state.publicOrderPendingSubmission?.note ?? document.getElementById("orderNote").value.trim();
   renderReviewOrder(entries, note);
-  document.getElementById("reviewOrderModal").classList.remove("hidden");
+  const dialog = document.getElementById("reviewOrderModal");
+  dialog.classList.remove("hidden");
+  dialog.showModal();
 }
 
 function trackedCustomerOrders() {
@@ -2123,7 +2267,7 @@ function renderCustomerOrderStatus() {
                 <div>
                   <p class="eyebrow">Order #${escapeHtml(order.number)}</p>
                   <h3>${escapeHtml(customerStatusLabel(order.status))}</h3>
-                  <p class="customer-status-meta">${escapeHtml(order.createdLabel || dateLabel(order.createdAt))} - ${money(orderTotal(order))}</p>
+                  <p class="customer-status-meta">${escapeHtml(order.createdLabel || dateLabel(order.createdAt))} - ${customerOrderAmount(order)}</p>
                 </div>
                 <span class="status-pill ${String(order.status || "").toLowerCase()}">${escapeHtml(customerStatusLabel(order.status))}</span>
               </div>
@@ -2146,7 +2290,7 @@ function renderCustomerOrderStatus() {
               ${order.status === "Ready" ? `<p class="customer-status-callout">Your order is ready.</p>` : ""}
               ${order.cloudStatus !== "synced" ? `<p class="customer-status-warning">Live status is unavailable while this order is offline.</p>` : ""}
               <div class="customer-status-footer">
-                <span>${customerStatusError && order.cloudId ? "Waiting for connection" : finalStatus ? "Order complete" : "Kitchen is updating this order"}</span>
+                <span>${order.customerStatusError && order.cloudId ? "Waiting for connection" : finalStatus ? "Order complete" : "Kitchen is updating this order"}</span>
                 ${finalStatus ? `<button class="ghost-button" type="button" data-dismiss-customer-order="${escapeHtml(order.id)}">Hide</button>` : ""}
               </div>
             </article>
@@ -2161,35 +2305,62 @@ function renderCustomerOrderStatus() {
   });
 }
 
+function reconcileCustomerOrder(order, status) {
+  if (!status || status.id !== order.cloudId || !Array.isArray(status.items) || !status.items.length) return false;
+  if (status.items.some((item) => !item || item.unit_price == null || item.base_price == null)) return false;
+  const items = status.items.map((item) => ({
+    itemId: item.menu_item_id, menuItemCloudId: item.menu_item_id, name: item.name,
+    price: Number(item.unit_price), basePrice: Number(item.base_price),
+    quantity: Number(item.quantity), options: item.options || []
+  }));
+  if (items.some((item) => !Number.isFinite(item.price) || item.price < 0
+      || !Number.isInteger(item.quantity) || item.quantity < 1)) return false;
+  order.items = items;
+  order.total = Math.round(items.reduce((sum, item) => sum + Math.round(item.price * 100) * item.quantity, 0)) / 100;
+  order.customerAmountsPending = false;
+  return true;
+}
+
+function customerOrderAmount(order) {
+  return order.customerAmountsPending ? "Amount updating…" : money(orderTotal(order));
+}
+
 async function syncCustomerOrderStatuses() {
   if (customerStatusBusy || document.hidden || activeView !== "customer" || staffUser) return;
-  const orders = trackedCustomerOrders().filter((order) => order.cloudId && !["Served", "Paid", "Cancelled"].includes(order.status));
+  const orders = trackedCustomerOrders().filter((order) => order.cloudId
+    && (order.customerAmountsPending || !["Served", "Paid", "Cancelled"].includes(order.status)));
   if (!orders.length || !window.TableOrderCloud?.loadCustomerOrderStatus) return;
-
+  const tableId = selectedTableId, token = lockedTableToken, generation = qrSessionGeneration;
+  const isCurrent = () => activeView === "customer" && !staffUser && selectedTableId === tableId
+    && lockedTableToken === token && qrSessionGeneration === generation;
   customerStatusBusy = true;
   try {
-    const results = await Promise.all(
-      orders.map((order) =>
-        window.TableOrderCloud.loadCustomerOrderStatus(order.cloudId, order.id, currentTable()?.token)
-      )
-    );
-
-    results.forEach((status, index) => {
-      if (!status) return;
-      const order = orders[index];
-      order.number = Number(status.order_number) || order.number;
-      order.status = ({ new: "New", preparing: "Preparing", ready: "Ready", completed: "Served", cancelled: "Cancelled" })[status.status] || status.status || order.status;
-      order.total = Number(status.total) || order.total;
-      order.servedAt = status.served_at || order.servedAt || null;
-      order.closedAt = status.closed_at || order.closedAt || null;
-      order.cloudStatus = "synced";
-    });
-    customerStatusError = "";
-    persistPublicOrderTracking();
-    saveState();
-    renderCustomerOrderStatus();
-  } catch (error) {
-    customerStatusError = error.message;
+    const results = await Promise.allSettled(orders.map(async (order) => {
+      try {
+        const status = await window.TableOrderCloud.loadCustomerOrderStatus(order.cloudId, order.id, currentTable()?.token);
+        if (!isCurrent() || !state.orders.includes(order) || !order.customerTracked) return;
+        if (!status || status.id !== order.cloudId) throw new Error("Order status could not be verified.");
+        order.number = Number(status.order_number) || order.number;
+        order.status = ({ new: "New", preparing: "Preparing", ready: "Ready", completed: "Served", cancelled: "Cancelled" })[status.status] || status.status || order.status;
+        if (!reconcileCustomerOrder(order, status)) order.customerAmountsPending = true;
+        order.servedAt = status.served_at || order.servedAt || null;
+        order.closedAt = status.closed_at || order.closedAt || null;
+        order.cloudStatus = "synced";
+        order.customerStatusError = "";
+      } catch (error) {
+        if (isCurrent() && state.orders.includes(order)) order.customerStatusError = error.message;
+        throw error;
+      } finally {
+        if (isCurrent()) {
+          persistPublicOrderTracking();
+          saveState();
+          renderCustomerOrderStatus();
+          renderOrderConfirmation();
+        }
+      }
+    }));
+    if (!isCurrent()) return;
+    customerStatusError = results.find((result) => result.status === "rejected")?.reason?.message || "";
     renderCustomerOrderStatus();
   } finally {
     customerStatusBusy = false;
@@ -2203,10 +2374,28 @@ function startCustomerOrderStatusSync() {
 }
 
 async function submitOrder() {
-  if (!restaurant().isOpen) return;
   const isPublicOrder = isCanonicalPublicOrderRoute();
   if (isPublicOrder && publicOrderSubmissionInProgress) return;
+  // The shared Customer view is also reachable from staff dashboards and the
+  // APK shell. Those entrypoints do not authorize public order creation.
+  if (!isPublicOrder) {
+    showOrderToast("Scan the current table QR code to order. Ask staff for a valid QR code; your cart has been kept.", "warning");
+    return;
+  }
+  if (!restorePublicOrderDraft()) return;
+  if (!restaurant().isOpen && !state.publicOrderPendingSubmission) return;
   const entries = cartEntries();
+  if (isPublicOrder && entries.length > 50) {
+    // Such a payload cannot have committed: the canonical RPC rejects its line
+    // count before writes. Also recover oversized attempts saved by older UI.
+    if (state.publicOrderPendingSubmission) {
+      delete state.publicOrderPendingSubmission;
+      try { saveState(); } catch { /* No request was sent; keep local editing available. */ }
+    }
+    renderCart();
+    showOrderToast("Orders can contain at most 50 item lines. Remove a line before sending.", "warning");
+    return;
+  }
   if (!entries.length) return;
   if (isPublicOrder) publicOrderSubmissionInProgress = true;
   closeReviewOrder();
@@ -2231,7 +2420,8 @@ async function submitOrder() {
   const tax = cartTax();
   const subtotal = subtotalBeforeTax(total);
   if (isPublicOrder && !isValidPublicOrderIdempotencyKey(publicOrderIdempotencyKey)) publicOrderIdempotencyKey = createPublicOrderIdempotencyKey();
-  const order = {
+  const order = isPublicOrder && state.publicOrderPendingSubmission
+    ? JSON.parse(JSON.stringify(state.publicOrderPendingSubmission)) : {
     id: `ord_${Date.now()}`,
     idempotencyKey: publicOrderIdempotencyKey,
     number: state.orders.length + 1001,
@@ -2257,51 +2447,78 @@ async function submitOrder() {
     }))
   };
 
-  if (!isPublicOrder) {
-    state.orders.unshift(order);
-    state.cart = [];
-    document.getElementById("orderNote").value = "";
-    saveState();
-    renderCart();
-  }
-
   try {
+    if (isPublicOrder && !state.publicOrderPendingSubmission) {
+      // Save the exact request before dispatch: an uncertain result must only
+      // replay this payload/UUID, even after menu changes or a page reload.
+      state.publicOrderPendingSubmission = JSON.parse(JSON.stringify(order));
+      try { persistPublicOrderDraft(); }
+      catch {
+        delete state.publicOrderPendingSubmission;
+        showOrderToast("This browser could not save your order for safe retry. Free browser storage and try again.", "warning");
+        return;
+      }
+    }
+    if (isPublicOrder) renderCart();
     if (!restaurant().cloudId || !allTables().find((entry) => entry.id === selectedTableId)?.cloudId) {
       await loadCloudDataIntoApp({ silent: true });
     }
     const profile = restaurant();
     const table = allTables().find((entry) => entry.id === selectedTableId);
     const cloudOrder = await window.TableOrderCloud.submitOrder(order, profile.cloudId, table?.cloudId);
+    if (typeof cloudOrder?.id !== "string" || !cloudOrder.id.trim()) {
+      throw new Error("The server did not acknowledge the order. Retry this cart to confirm delivery.");
+    }
     order.cloudId = cloudOrder.id;
+    order.customerAmountsPending = !reconcileCustomerOrder(order, cloudOrder.snapshot);
     if (cloudOrder.number) order.number = cloudOrder.number;
     order.cloudStatus = "synced";
     order.cloudError = "";
     if (isCanonicalPublicOrderRoute()) {
-      state.orders.unshift(order);
+      // Reload can restore both records if interrupted between these storage operations.
+      const trackedOrders = [order, ...state.orders.filter((entry) => entry.cloudId !== order.cloudId)];
+      try {
+        persistPublicOrderTracking(trackedOrders);
+        clearPublicOrderDraft();
+      } catch {
+        showOrderToast("Your order was received. This device could not finish saving tracking. Retry confirmation with this cart or ask staff for the order status.", "warning");
+        return;
+      }
+      state.orders = trackedOrders;
       state.cart = [];
       document.getElementById("orderNote").value = "";
-      clearPublicOrderDraft();
+      delete state.publicOrderPendingSubmission;
       publicOrderIdempotencyKey = "";
-      persistPublicOrderTracking();
     }
     lastConfirmedOrderId = order.id;
     showOrderSuccessModal(order);
     showOrderToast("Order sent to the kitchen.", "success");
   } catch (error) {
-    if (!isPublicOrder) {
-      order.cloudStatus = "local";
-      order.cloudError = error.message;
+    // These canonical SQL errors occur only after checking for an existing
+    // operation. They prove this request was rejected, rather than committed
+    // with a lost response. Token/key errors remain unresolved and locked.
+    const rejected = isPublicOrder && error.status === 400 && error.code === "P0001"
+      && ["INVALID_ORDER_ITEM", "INVALID_ORDER_OPTIONS", "PUBLIC_ORDERING_UNAVAILABLE"].includes(error.message);
+    if (rejected) {
+      delete state.publicOrderPendingSubmission;
+      publicOrderIdempotencyKey = createPublicOrderIdempotencyKey();
     }
     console.error("Cloud order delivery failed:", error);
-    showOrderToast(isPublicOrder
-      ? "We could not confirm delivery. Your order may have reached the kitchen. Keep this cart unchanged and retry, or ask staff before creating a new order."
-      : `Cloud delivery failed: ${error.message}`, "warning");
+    const tokenRejected = error.code === "P0001" && error.message === "PUBLIC_TOKEN_NOT_FOUND";
+    const keyReused = error.code === "P0001" && error.message === "IDEMPOTENCY_KEY_REUSED";
+    showOrderToast(tokenRejected
+      ? "This QR code is invalid or no longer active. Your cart has been kept. Ask staff to check whether the order arrived and provide a current QR code before placing another order."
+      : keyReused
+      ? "This order retry could not be verified. Your cart has been kept. Ask staff to check the existing order before placing another order."
+      : rejected
+      ? "Your order was not accepted. Review the items and options, or ask staff if ordering is closed."
+      : "We could not confirm delivery. Your order may have reached the kitchen. Keep this cart unchanged and retry, or ask staff before creating a new order. Check your connection before retrying.", "warning");
   } finally {
     if (isPublicOrder) publicOrderSubmissionInProgress = false;
+    renderCart();
   }
 
   saveState();
-  renderCart();
   renderCustomerOrderStatus();
   syncCustomerOrderStatuses();
 }
@@ -2314,17 +2531,26 @@ async function updateOrderStatus(orderId, status) {
   const order = state.orders.find((entry) => entry.id === orderId);
   if (!order) return;
   if (order.cloudId && kitchenStatusUpdateIds.has(orderId)) return;
+  let cancellationReason;
+  if (status === "Cancelled") {
+    const reason = window.prompt("Reason for cancelling this order (1-500 characters):");
+    if (reason === null) return;
+    cancellationReason = reason.trim();
+    if (!cancellationReason || cancellationReason.length > 500) {
+      showOrderToast("Enter a cancellation reason of 1-500 characters.", "warning");
+      return;
+    }
+  }
   const previousStatus = order.status;
   const previousServedAt = order.servedAt;
   order.status = status;
   if (status === "Served") order.servedAt = new Date().toISOString();
-  saveState();
-  render();
-
-  if (!order.cloudId) return;
-  kitchenStatusUpdateIds.add(orderId);
+  if (order.cloudId) kitchenStatusUpdateIds.add(orderId);
   try {
-    await window.TableOrderCloud.updateOrderStatus(order.cloudId, status);
+    saveState();
+    render();
+    if (!order.cloudId) return;
+    await window.TableOrderCloud.updateOrderStatus(order.cloudId, status, undefined, cancellationReason);
     lastCloudSyncAt = new Date();
     setCloudSyncStatus("live", "Live", cloudSyncSummary());
     syncCloudOrders({ notify: false });
@@ -2337,8 +2563,7 @@ async function updateOrderStatus(orderId, status) {
     showOrderToast(`Status was not updated: ${error.message}`, "warning");
     await syncCloudOrders({ notify: false });
   } finally {
-    kitchenStatusUpdateIds.delete(orderId);
-    renderKitchen();
+    if (kitchenStatusUpdateIds.delete(orderId)) renderKitchen();
   }
 }
 
@@ -2368,7 +2593,7 @@ async function markOrdersPaid(orders, method = "Card") {
     showOrderToast("The requested order is no longer available. Refresh the Front Desk list before recording payment.", "warning");
     return;
   }
-  if (orders.some((order) => order.confirmedPayment?.paymentStatus === "paid")) {
+  if (orders.some((order) => order.confirmedPayment?.paymentStatus === "paid" && !order.paymentAttempt)) {
     showOrderToast("This order is already paid according to the authoritative ledger.", "warning");
     return;
   }
@@ -2547,9 +2772,14 @@ function renderInvoice() {
   const table = tables.find((entry) => entry.id === selectedFrontTableId) || tables[0];
   const orders = openOrdersForTable(table.id);
   const lines = orders.flatMap((order) => order.items.map((item) => ({ ...item, orderNumber: order.number, orderStatus: order.status })));
-  const subtotal = orders.reduce((sum, order) => sum + orderSubtotal(order), 0);
-  const tax = orders.reduce((sum, order) => sum + orderTax(order), 0);
-  const total = orders.reduce((sum, order) => sum + orderTotal(order), 0);
+  // Keep the displayed amount consistent with payment preflight even when
+  // operational item snapshots precede the authoritative financial snapshot.
+  const financialOrders = orders.map((order) => order.authoritativePaymentSummary && !order.financialSyncUnavailable
+    ? { ...order, total: order.authoritativePaymentSummary.totalCents / 100, items: [] } : order);
+  const subtotal = financialOrders.reduce((sum, order) => sum + orderSubtotal(order), 0);
+  const tax = financialOrders.reduce((sum, order) => sum + orderTax(order), 0);
+  const total = orders.reduce((sum, order) => sum + (order.authoritativePaymentSummary && !order.financialSyncUnavailable
+    ? order.authoritativePaymentSummary.totalCents / 100 : orderTotal(order)), 0);
   const formContext = `${staffUser?.restaurantId || ""}:${table.id}`;
   const paymentForm = panel.paymentFormContext === formContext ? {
     method: document.getElementById("paymentMethod")?.value || "Card",
@@ -2557,9 +2787,11 @@ function renderInvoice() {
     note: document.getElementById("paymentNote")?.value || ""
   } : { method: "Card", reference: "", note: "" };
   panel.paymentFormContext = orders.length ? formContext : "";
-  const hasConfirmedPartial = orders.some((order) => order.confirmedPayment?.paymentStatus === "partial");
+  const financialUnavailable = orders.some((order) => order.financialSyncUnavailable);
+  const hasPendingPayment = orders.some((order) => order.paymentAttempt);
+  const hasConfirmedPartial = !financialUnavailable && orders.some((order) => order.confirmedPayment?.paymentStatus === "partial");
   const remainingCents = hasConfirmedPartial
-    ? orders.reduce((sum, order) => sum + paymentAmountCents(order), 0)
+    ? orders.reduce((sum, order) => sum + (order.authoritativePaymentSummary?.remainingCents ?? paymentAmountCents(order)), 0)
     : null;
 
   if (!orders.length) {
@@ -2600,19 +2832,22 @@ function renderInvoice() {
     <div class="line-row"><span>Subtotal ex. GST</span><strong>${money(subtotal)}</strong></div>
     <div class="line-row"><span>GST included</span><strong>${money(tax)}</strong></div>
     <div class="line-row"><span>Total</span><strong>${money(total)}</strong></div>
+    ${financialUnavailable ? '<p class="muted" role="alert">Payment balance unavailable. Orders are up to date; payment is blocked until balances can be verified.</p>' : ""}
+    ${hasPendingPayment ? '<p class="muted" role="status">A payment attempt is awaiting confirmation. Retry uses the original payment details.</p>' : ""}
     ${hasConfirmedPartial ? `<div class="line-row"><span>Remaining after confirmed payments</span><strong>${money(remainingCents / 100)}</strong></div>` : ""}
     <div class="invoice-actions">
       <select id="paymentMethod" aria-label="Payment method"><option>Card</option><option>Cash</option><option>EFTPOS</option><option>Other</option></select>
       <input id="paymentReference" type="text" maxlength="80" placeholder="Reference (optional)" aria-label="Payment reference">
       <input id="paymentNote" type="text" maxlength="200" placeholder="Note (required for Other)" aria-label="Payment note">
       <button class="primary-button" id="printInvoice">Print Invoice</button>
-      <button class="ghost-button" id="markPaid">Record payment</button>
+      <button class="ghost-button" id="markPaid">${hasPendingPayment ? "Retry payment confirmation" : "Record payment"}</button>
     </div>
   `;
 
   document.getElementById("paymentMethod").value = paymentForm.method;
   document.getElementById("paymentReference").value = paymentForm.reference;
   document.getElementById("paymentNote").value = paymentForm.note;
+  document.getElementById("markPaid").disabled = financialUnavailable;
   document.getElementById("printInvoice").addEventListener("click", () => printInvoice(table.id));
   document.getElementById("markPaid").addEventListener("click", () => markOrdersPaid(orders, document.getElementById("paymentMethod").value));
 }
@@ -3275,7 +3510,7 @@ function renderBrand() {
   const profile = restaurant();
   document.getElementById("restaurantTitle").textContent = profile.name;
   document.getElementById("brandSubtitle").textContent = profile.subtitle || defaultRestaurant.subtitle;
-  document.getElementById("openStatus").textContent = profile.isOpen ? "Open" : "Closed";
+  document.getElementById("openStatus").textContent = state.tableLoadError ? "Status unknown" : profile.isOpen ? "Open" : "Closed";
   document.getElementById("openStatus").className = `status-pill ${profile.isOpen ? "ready" : ""}`;
 
   const logo = document.getElementById("brandLogo");
@@ -4196,9 +4431,11 @@ async function loadCloudDataIntoApp(options = {}) {
     state.soldOutIds = cloud.menuItems.filter((item) => item.is_available === false || item.sold_out).map((item) => item.local_id);
     if (isAuthenticatedDashboardRoute()) dashboardCatalogueState = "ready";
 
-    restorePublicOrderDraft();
-    saveState();
+    if (APP_ROUTE.area === "order") delete state.tableLoadError;
+    const draftReady = restorePublicOrderDraft();
+    if (APP_ROUTE.area !== "order") saveState();
     render();
+    if (draftReady === false) return false;
     if (!silent) {
       setDatabaseStatus(
         cloud.menuItems.length ? "connected" : "warning",
@@ -4209,6 +4446,17 @@ async function loadCloudDataIntoApp(options = {}) {
     return true;
   } catch (error) {
     if (isAuthenticatedDashboardRoute()) { dashboardCatalogueState = "error"; renderMenu(); }
+    // Keep a previously loaded table and pending order intact on a failed refresh.
+    if (APP_ROUTE.area === "order" && !state.restaurant.cloudId) {
+      const invalid = error.code === "P0001" && error.message === "PUBLIC_TOKEN_NOT_FOUND";
+      state.restaurant.name = invalid ? "QR code unavailable" : "Menu unavailable";
+      state.tableLoadError = invalid
+        ? "Ask staff for a current QR code. If you tried to order, check with staff before ordering again."
+        : "Check your connection and reload this page.";
+      renderBrand();
+      renderTablePicker();
+      renderCart();
+    }
     if (!silent) setDatabaseStatus("error", "Cloud load failed", error.message);
     return false;
   } finally {
@@ -4350,14 +4598,18 @@ function openOptionModal(itemId) {
     )
     .join("");
 
-  document.getElementById("optionModal").classList.remove("hidden");
+  const dialog = document.getElementById("optionModal");
+  dialog.classList.remove("hidden");
+  dialog.showModal();
   document.querySelectorAll("#optionGroups input").forEach((input) => input.addEventListener("change", renderOptionTotal));
   renderOptionTotal();
 }
 
 function closeOptionModal() {
   optionItemId = "";
-  document.getElementById("optionModal").classList.add("hidden");
+  const dialog = document.getElementById("optionModal");
+  dialog.close();
+  dialog.classList.add("hidden");
 }
 
 function selectedOptionsForModal() {
@@ -4464,9 +4716,15 @@ let platformRestaurants = [];
 let inviteAuthMode = "signup";
 let restaurantTeamData = { staff: [], invites: [] };
 
+function finishStartup() {
+  document.body.classList.remove("startup-pending");
+  document.body.removeAttribute("aria-busy");
+}
+
 function setGatewayVisible(visible) {
   document.getElementById("accountGateway")?.classList.toggle("hidden", !visible);
   document.body.classList.toggle("account-flow-active", Boolean(visible));
+  finishStartup();
 }
 
 function setOwnerAuthMode() {
@@ -4480,7 +4738,11 @@ function setOwnerAuthMode() {
 function setOwnerFlowError(message = "", target = "ownerAuthError") {
   const node = document.getElementById(target);
   if (!node) return;
-  const friendly = /TENANT_SELECTION_REQUIRED/.test(message) ? "Choose a restaurant to continue." : message;
+  const friendly = /TENANT_SELECTION_REQUIRED/.test(message)
+    ? "Choose a restaurant to continue."
+    : /PLATFORM_RESTAURANT_ACCESS_DENIED/.test(message)
+      ? "Your platform account needs an active staff membership to open this restaurant workspace."
+      : message;
   node.textContent = friendly;
   node.classList.toggle("hidden", !friendly);
 }
@@ -4549,6 +4811,9 @@ function updateInviteAuthMode(mode) {
 }
 
 let acceptedStaffInvite = null;
+function invitationSessionMatches(session, context) {
+  return Boolean(session?.user?.id && session.user.id === context.userId && session._auth_epoch === context.authEpoch);
+}
 function showInvitePasswordSetup() {
   showInviteAuth();
   document.getElementById("inviteAuthForm").classList.add("hidden");
@@ -4565,13 +4830,13 @@ async function finishStaffInvite(setPassword) {
   document.getElementById("skipInvitePassword").disabled = true;
   try {
     const session = await window.TableOrderCloud.verifyInvitationSession();
-    if (!acceptedStaffInvite || acceptedStaffInvite !== context || session.user.id !== context.userId) throw new Error("Please sign in again.");
+    if (acceptedStaffInvite !== context || !invitationSessionMatches(session, context)) throw new Error("Please sign in again.");
     if (setPassword) {
       if (password.value.length < 8) throw new Error("Use at least 8 characters.");
       if (password.value !== confirm.value) throw new Error("Passwords do not match.");
-      await window.TableOrderCloud.setInvitationPassword(password.value);
+      await window.TableOrderCloud.setInvitationPassword(password.value, context);
     }
-    if (acceptedStaffInvite !== context || (await window.TableOrderCloud.getSession())?.user?.id !== context.userId) return;
+    if (acceptedStaffInvite !== context || !invitationSessionMatches(await window.TableOrderCloud.getSession(), context)) return;
     password.value = ""; confirm.value = "";
     window.location.href = `/dashboard/${encodeURIComponent(context.slug)}/dashboard`;
   } catch (error) { setInviteAuthError(/match|8 characters/.test(error.message) ? error.message : "We could not finish account setup. Please sign in again or try password recovery."); }
@@ -4582,9 +4847,11 @@ let invitePasswordBusy = false;
 async function acceptCurrentRestaurantInvite() {
   const token = window.TableOrderCloud.routeContext().inviteToken;
   if (!token) throw new Error("This invitation link is incomplete.");
-  await window.TableOrderCloud.verifyInvitationSession();
+  const session = await window.TableOrderCloud.verifyInvitationSession();
+  const context = { userId: session.user.id, authEpoch: session._auth_epoch };
   const accepted = await window.TableOrderCloud.acceptRestaurantInvite(token);
-  acceptedStaffInvite = { userId: (await window.TableOrderCloud.getSession()).user.id, slug: accepted.restaurant_slug };
+  if (!invitationSessionMatches(await window.TableOrderCloud.getSession(), context)) throw new Error("Please sign in again.");
+  acceptedStaffInvite = { ...context, slug: accepted.restaurant_slug };
   showInvitePasswordSetup();
 }
 
@@ -4664,23 +4931,36 @@ function showRestaurantSelector(memberships) {
 async function continueOwnerSession() {
   try {
     clearIssuedQrSessionState();
+    const generation = qrSessionGeneration;
+    const initialPath = window.location?.pathname;
     const route = window.TableOrderCloud?.routeContext?.() || APP_ROUTE;
     const restaurantArea = ["dashboard", "kitchen", "frontdesk", "reports", "setup"].includes(route.area);
 
     if (restaurantArea && route.restaurantSlug) {
       const master = await window.TableOrderCloud.getPlatformProfile();
+      if (generation !== qrSessionGeneration) return;
       const profile = master
         ? await window.TableOrderCloud.getPlatformDashboardProfile(route.restaurantSlug)
         : await window.TableOrderCloud.getStaffProfile();
+      if (generation !== qrSessionGeneration) return;
       staffUser = profile;
+      const isCurrentProfile = () => generation === qrSessionGeneration && staffUser?.id === profile.id
+        && staffUser?.restaurantId === profile.restaurantId && staffUser?.role === profile.role;
       beginPaymentFinancialSession(profile);
       onboardingRestaurant = { id: profile.restaurantId, slug: profile.restaurantSlug, name: profile.restaurantName };
-      setGatewayVisible(false);
       await loadCloudDataIntoApp({ silent: true });
+      if (!isCurrentProfile()) return;
       await checkDatabaseConnection();
+      if (!isCurrentProfile()) return;
       renderStaffSession();
       startCloudOrderSync();
-      setView(route.area === "dashboard" ? "setup" : route.area, { updateUrl: false });
+      if (window.location?.pathname !== initialPath) return;
+      const defaultView = profile.role === "kitchen" ? "kitchen"
+        : ["staff", "cashier"].includes(profile.role) ? "frontdesk" : "setup";
+      if (!setView(route.area === "dashboard" ? defaultView : route.area, { updateUrl: false })) {
+        throw new Error("This account does not have access to this screen.");
+      }
+      setGatewayVisible(false);
       return;
     }
 
@@ -4750,8 +5030,10 @@ function renderPlatformRestaurants() {
         <p class="platform-address">${escapeHtml(entry.address || "No address added")}</p>
       </div>
       <div class="platform-card-actions">
-        <span class="muted">Generate a QR from the restaurant dashboard after selecting a table.</span>
-        <a class="submit-button" href="/dashboard/${encodeURIComponent(entry.slug)}/dashboard" target="_blank" rel="noopener">Open dashboard</a>
+        ${entry.canOpenWorkspace
+          ? `<span class="muted">Generate a QR from the restaurant dashboard after selecting a table.</span>
+            <a class="submit-button" href="/dashboard/${encodeURIComponent(entry.slug)}/dashboard" target="_blank" rel="noopener">Open dashboard</a>`
+          : `<span class="muted" role="status">No active staff membership. Request access from a restaurant Owner.</span>`}
       </div>
     </article>
   `).join("");
@@ -5011,27 +5293,35 @@ async function initializeAccountFlow() {
     return;
   }
   if (["order", "restaurant"].includes(route.area)) return;
-  window.TableOrderCloud.consumeAuthRedirect?.();
+  await window.TableOrderCloud.consumeAuthRedirect?.();
   if (new URLSearchParams(window.location.hash.slice(1)).get("type") === "recovery") return;
   if (route.area === "join") {
-    const inviteSession = await window.TableOrderCloud.getSession();
-    if (inviteSession) {
-      try {
+    try {
+      const inviteSession = await window.TableOrderCloud.getSession();
+      if (inviteSession) {
         await acceptCurrentRestaurantInvite();
         return;
-      } catch (error) {
-        await window.TableOrderCloud.signOut().catch(() => {});
-        showInviteAuth();
-        updateInviteAuthMode("login");
-        setInviteAuthError("This invitation is invalid, has expired or cannot be used by this account. Ask your restaurant Owner for a new invitation, or sign in with the email it was sent to.");
-        return;
       }
+      showInviteAuth();
+      updateInviteAuthMode("signup");
+    } catch (error) {
+      showInviteAuth();
+      updateInviteAuthMode("login");
+      setInviteAuthError("We could not complete this invitation. Refresh this invitation link to try again, or sign in with the email it was sent to. If it has expired or still cannot be accepted, ask your restaurant Owner for a new invitation.");
     }
-    showInviteAuth();
-    updateInviteAuthMode("signup");
     return;
   }
-  const session = await window.TableOrderCloud.getSession();
+  let session;
+  try { session = await window.TableOrderCloud.getSession(); }
+  catch (error) {
+    showOwnerAuth();
+    const temporary = error.code === "SESSION_PERSISTENCE_UNAVAILABLE" || !Number.isFinite(error.status)
+      || error.status === 408 || error.status === 429 || error.status >= 500;
+    setOwnerFlowError(temporary
+      ? "Your saved sign-in could not be restored. Check browser storage and your connection, then refresh this page or sign in again."
+      : error.message);
+    return;
+  }
   if (!session) {
     showOwnerAuth();
     return;
@@ -5086,6 +5376,7 @@ function bindGlobalActions() {
     if (event.target.id === "staffAuthModal") closeStaffLogin();
   });
   document.getElementById("clearCart").addEventListener("click", () => {
+    if (isCanonicalPublicOrderRoute() && (state.publicOrderPendingSubmission || publicOrderSubmissionInProgress)) return;
     state.cart = [];
     if (isCanonicalPublicOrderRoute()) publicOrderIdempotencyKey = "";
     lastConfirmedOrderId = "";
@@ -5094,6 +5385,10 @@ function bindGlobalActions() {
   });
 
   document.getElementById("orderNote")?.addEventListener("input", () => {
+    if (isCanonicalPublicOrderRoute() && state.publicOrderPendingSubmission) {
+      document.getElementById("orderNote").value = state.publicOrderPendingSubmission.note;
+      return;
+    }
     if (isCanonicalPublicOrderRoute()) saveState();
   });
 
@@ -5216,6 +5511,14 @@ function bindGlobalActions() {
   document.getElementById("loadCloudData").addEventListener("click", loadCloudDataIntoApp);
   document.getElementById("confirmOptions").addEventListener("click", confirmOptionSelection);
   document.getElementById("cancelOptions").addEventListener("click", closeOptionModal);
+  document.getElementById("optionModal").addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeOptionModal();
+  });
+  document.getElementById("reviewOrderModal").addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeReviewOrder();
+  });
   document.getElementById("optionModal").addEventListener("click", (event) => {
     if (event.target.id === "optionModal") closeOptionModal();
   });
@@ -5252,16 +5555,46 @@ function render() {
 renderTabs();
 bindGlobalActions();
 render();
-if (!isUnscopedAccountEntry() && !["forgot-password", "reset-password"].includes(APP_ROUTE.area)) {
-checkDatabaseConnection();
-if (APP_ROUTE.area !== "legacy-order" && !isAuthenticatedDashboardRoute()) loadCloudDataIntoApp({ silent: true });
-initializeStaffAuth();
+const isPublicEntry = ["order", "legacy-order", "restaurant"].includes(APP_ROUTE.area);
+if (isPublicEntry) {
+  checkDatabaseConnection();
+  if (APP_ROUTE.area !== "legacy-order") loadCloudDataIntoApp({ silent: true });
+  initializeStaffAuth();
+  initializeAccountFlow();
+  finishStartup();
+  startCustomerOrderStatusSync();
+} else {
+  initializeAccountFlow().catch((error) => {
+    showOwnerAuth();
+    setOwnerFlowError(error.message);
+  });
 }
-initializeAccountFlow();
-if (!isUnscopedAccountEntry()) startCustomerOrderStatusSync();
+
+// Clear rendered staff/financial state when another tab changes identity or
+// Auth rejects the active session. Renewal in the same identity emits no event.
+window.addEventListener?.("aveniq:auth-state-change", event => {
+  if (event.detail?.signedIn && !event.detail.external) return;
+  const hadStaffSession = Boolean(staffUser || platformUser || onboardingRestaurant);
+  stopCloudOrderSync();
+  clearIssuedQrSessionState();
+  staffUser = null;
+  platformUser = null;
+  platformRestaurants = [];
+  onboardingRestaurant = null;
+  onboardingMenuItems = [];
+  pendingStaffView = "";
+  renderStaffSession();
+  if (hadStaffSession || (event.detail?.external && isAuthenticatedDashboardRoute())) {
+    // Hide privileged panels immediately while a fresh entry rebuilds tenant data.
+    if (typeof showOwnerAuth === "function") showOwnerAuth();
+    if (!staffLogoutPending) window.location.replace("/login");
+  }
+});
 
 document.addEventListener("visibilitychange", () => {
-  if (isUnscopedAccountEntry()) return;
+  if (!isPublicEntry && !staffUser) return;
   if (!document.hidden && staffUser) syncCloudOrders({ notify: false });
   if (!document.hidden && !staffUser) syncCustomerOrderStatuses();
 });
+
+window.getKitchenPrintContext = () => ({ staff: staffUser, activeView });

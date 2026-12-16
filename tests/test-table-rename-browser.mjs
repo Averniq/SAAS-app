@@ -17,12 +17,13 @@ const publicOriginal='synthetic-public-original';
 let table={...original}, role='owner', failPatch=false, patchCount=0;
 const order={id:'70000000-0000-4000-8000-000000000001',local_id:'order-local',restaurant_id:restaurant.id,table_id:original.id,order_number:42,status:'preparing',total:4,subtotal:3.64,tax:.36,created_at:new Date().toISOString(),order_items:[{id:'item-1',menu_item_id:'menu-1',item_name:'Soup',price:4,quantity:1,options:[]}]};
 const calls=[];
-function session(){return {access_token:'synthetic-normal-token',expires_at:Math.floor(Date.now()/1000)+3600,user};}
+function session(){return {access_token:'synthetic-normal-token',refresh_token:'synthetic-refresh-token',expires_at:Math.floor(Date.now()/1000)+3600,user};}
 const server=createServer(async(req,res)=>{try{
  if(req.url==='/__mock-auth'){
   const chunks=[];for await(const c of req)chunks.push(c);const call=JSON.parse(Buffer.concat(chunks).toString());calls.push(call);
   const url=new URL(call.url), body=call.options.body?JSON.parse(call.options.body):{};let data=[];
-  if(url.pathname.endsWith('/platform_admins'))data=[];
+  if(url.pathname.endsWith('/user'))data=user;
+  else if(url.pathname.endsWith('/platform_admins'))data=[];
   else if(url.pathname.endsWith('/restaurant_staff'))data=[{restaurant_id:restaurant.id,role,restaurants:restaurant}];
   else if(url.pathname.endsWith('/restaurants'))data=[restaurant];
   else if(url.pathname.endsWith('/tables')){
@@ -36,7 +37,7 @@ const server=createServer(async(req,res)=>{try{
    }else data=[table];
   }
   else if(url.pathname.endsWith('/menu_items'))data=[{id:'menu-1',local_id:'m1',name:'Soup',category:'Soups',price:4,is_available:true,tags:[]}];
-  else if(url.pathname.endsWith('/orders'))data=[{...order,tables:{local_id:table.local_id,table_name:table.table_name}}];
+  else if(url.pathname.endsWith('/orders'))data=url.searchParams.has('id')?[]:[{...order,tables:{local_id:table.local_id,table_name:table.table_name}}];
   else if(url.pathname.endsWith('/list_restaurant_team'))data={members:[],invites:[]};
   else if(url.pathname.endsWith('/get_public_qr_table_token_metadata'))data=[{table_id:table.id,has_active_token:true}];
   else if(url.pathname.endsWith('/get_public_qr_order_context')){
@@ -48,6 +49,7 @@ const server=createServer(async(req,res)=>{try{
   else if(url.pathname.includes('/get_report_dashboard'))data={};
   res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(data));return;
  }
+ if(req.url==='/__fixture-reset.html'){res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});res.end('<!doctype html><title>Isolated table fixture reset</title>');return;}
  let path=new URL(req.url,'http://localhost').pathname;
  if(!/\.(js|css|png|svg|webmanifest|webp)$/.test(path))path='/index.html';
  const data=path==='/supabase-config.js'?'window.TABLEORDER_SUPABASE={url:"https://mock.invalid",publishableKey:"sb_publishable_mock"};':await readFile(join(root,path.startsWith('/vendor/')?'dist'+path:path));
@@ -116,14 +118,20 @@ try {
   await send('Network.enable');
   await send('Network.setBlockedURLs',{urls:['https://*','http://mock.invalid/*']});
   async function navigate(path){await send('Page.navigate',{url:origin+path});await waitFor('document.readyState === "complete" && Boolean(window.TableOrderCloud)','page load');}
+  async function resetFixtureSession(stored){
+   await send('Page.navigate',{url:origin+'/__fixture-reset.html'});
+   await waitFor('location.pathname==="/__fixture-reset.html" && document.readyState==="complete" && !window.TableOrderCloud','inert session reset');
+   await evaluate("new Promise((resolve,reject)=>{const r=indexedDB.open('aveniq-auth',1);r.onupgradeneeded=()=>r.result.createObjectStore('sessions');r.onerror=()=>reject(r.error);r.onsuccess=()=>{const db=r.result;const tx=db.transaction('sessions','readwrite');tx.objectStore('sessions').clear();tx.oncomplete=()=>{db.close();localStorage.clear();resolve();};tx.onerror=()=>reject(tx.error);};})");
+   if(stored)await evaluate('localStorage.setItem("aveniq-owner-session",'+JSON.stringify(JSON.stringify(session()))+')');
+  }
   await navigate('/login');
   await mkdir(join(root,'artifacts/table-rename'),{recursive:true});
   for(const width of [375,768,1280]){
    table={...original};role='owner';failPatch=false;
    await send('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:width===375});
-   await evaluate('localStorage.clear();localStorage.setItem("aveniq-owner-session",'+JSON.stringify(JSON.stringify(session()))+')');
+   await resetFixtureSession(true);
    await navigate('/dashboard/fixture/dashboard');
-   await waitFor('Boolean(staffUser) && state.tables.length===1 && state.orders.some(o=>o.cloudId=== "70000000-0000-4000-8000-000000000001")','staff/cloud orders');
+   await waitFor('Boolean(staffUser) && state.tables.length===1 && state.orders.some(o=>o.cloudId=== "70000000-0000-4000-8000-000000000001") && !document.body.classList.contains("startup-pending")','staff/cloud orders');
    await evaluate('setView("setup");document.querySelector("[data-rename-table]").click()');
    await waitFor('Boolean(document.getElementById("tableRenameInput"))','rename form');
    await evaluate('document.getElementById("tableRenameInput").value="   ";document.querySelector("[data-table-rename-form]").requestSubmit()');
@@ -152,14 +160,14 @@ try {
    await evaluate('state.tables[0].name='+JSON.stringify(unsafe)+';render();setView("kitchen");setView("frontdesk")');
    assert.equal(await evaluate('Boolean(window.renameXss || document.querySelector("#kitchenBoard img[src=x],#frontTableList img[src=x],#invoicePanel img[src=x]"))'),false,'Renamed label cannot inject markup');
    table.name=table.table_name='Patio 1';
-   await evaluate('localStorage.clear()');await navigate('/order/'+publicOriginal);
+   await resetFixtureSession(false);await navigate('/order/'+publicOriginal);
    await waitFor('state.tables[0]?.name==="Patio 1"','same printed QR resolves renamed table');
    assert.equal(await evaluate('document.getElementById("customerTableName").textContent'),'Patio 1');
    assert.equal(await evaluate('state.tables[0].cloudId'),'cloud-four');
    console.log('PASS rename/cloud confirmation, Kitchen/Front Desk/Reports/customer QR and layout at '+width+'px');
   }
   for(const deniedRole of ['staff','cashier','kitchen']){
-   role=deniedRole;await evaluate('localStorage.setItem("aveniq-owner-session",'+JSON.stringify(JSON.stringify(session()))+')');await navigate('/dashboard/fixture/dashboard');
+   role=deniedRole;await resetFixtureSession(true);await navigate('/dashboard/fixture/dashboard');
    await waitFor('Boolean(staffUser) && state.tables.length===1','role startup');
    await evaluate('renderTableAdmin()');assert.equal(await evaluate('document.querySelectorAll("[data-rename-table]").length'),0,'Unauthorized role has no rename');
    const before=patchCount;await evaluate('startTableRename(state.tables[0].id)');assert.equal(patchCount,before,'Unauthorized invocation sends no PATCH');

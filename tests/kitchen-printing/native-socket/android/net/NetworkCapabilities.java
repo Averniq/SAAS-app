@@ -1,0 +1,6 @@
+package android.net;
+
+public class NetworkCapabilities {
+  public static final int TRANSPORT_WIFI = 1, TRANSPORT_ETHERNET = 3, TRANSPORT_VPN = 4;
+  public boolean hasTransport(int transport) { return transport == TRANSPORT_WIFI; }
+}

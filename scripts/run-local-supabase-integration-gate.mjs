@@ -3,6 +3,7 @@
 // It never accepts database URLs or credentials and always creates a unique
 // Docker network, containers, credentials, and frontend origin.
 import assert from 'node:assert/strict';
+import {waitForLocalService} from './local-service-readiness.mjs';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -22,6 +23,9 @@ const anonKey = sign({ role: 'anon' });
 const serviceKey = sign({ role: 'service_role' });
 const holds = process.argv.includes('--hold') || process.argv.includes('--browser-ipc') || process.argv.includes('--browser-port');
 let emailCapture = false;
+let kongProbe = false;
+let localDockerContext;
+let directRestPort;
 let mailPort;
 let appServer;
 let apiPort;
@@ -32,6 +36,15 @@ let checks = 0;
 let completed = false;
 let browserState;
 let gatePhase = 'local-stack';
+let gateOperation = 'stack-start';
+let diagnosticAction = null, beforeReadiness = null;
+const diagnosticEvents = [];
+async function diagnostic(event) {
+ const safe={phase:gatePhase,operation:gateOperation,...event};
+ diagnosticEvents.push(safe);if(diagnosticEvents.length>40)diagnosticEvents.shift();
+ if(diagnosticAction)await diagnosticAction(safe);
+}
+
 
 function sign(payload) {
   const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -51,7 +64,11 @@ function run(program, args, input = '', env = process.env) {
     child.stdin.end(input);
   });
 }
-function command(args, input = '') { return run('docker', args, input); }
+function command(args, input = '') {
+  if (!localDockerContext) return run('docker', args, input);
+  const guarded = ['create', 'run'].includes(args[0]) ? [args[0], '--pull=never', ...args.slice(1)] : args;
+  return run('docker', ['--context', localDockerContext, ...guarded], input);
+}
 function ok(result, label) {
   assert.equal(result.code, 0, `${label}: ${result.stderr || result.stdout}`);
   return result.stdout.trim();
@@ -67,18 +84,68 @@ async function port() {
   await new Promise(resolveClosed => server.close(resolveClosed));
   return value;
 }
+async function prepareKongProbe() {
+  assert.ok(!process.env.DOCKER_HOST && !process.env.DOCKER_TLS_VERIFY, 'Kong probe requires a local Docker context');
+  const context = await docker(['context', 'show']);
+  assert.match(context, /^[a-zA-Z0-9_.-]+$/);
+  const endpoint = await docker(['context', 'inspect', context, '--format', '{{.Endpoints.docker.Host}}']);
+  assert.match(endpoint, /^(?:npipe:\/\/\/\/\.\/pipe\/[a-zA-Z0-9_-]+|unix:\/\/\/[^\s]+)$/);
+  const pins = {
+    'postgres:15.8.1.085': 'af083ef64d0408c8f098ee6f5c364a59b26f36fbc0f3a334a62c5c1d57362e9b',
+    'gotrue:v2.196.0': 'c0c25187a6b835e65a6f6e6c6b39d090e832d40e6de5186f2c038e0411944232',
+    'postgrest:v16.2': '85258123312dc496ad4c2ed832154a65e9746f84df0d6d09b44229ff9230c08e',
+    'kong:2.8.1': '1b53405d8680a09d6f44494b7990bf7da2ea43f84a258c59717d4539abf09f6d',
+  };
+  for (const [tag, digest] of Object.entries(pins)) {
+    const image = await docker(['--context', context, 'image', 'inspect', '--format', '{{.Id}}', 'public.ecr.aws/supabase/' + tag]);
+    assert.equal(image, 'sha256:' + digest, 'Kong probe requires the exact cached ' + tag);
+  }
+  localDockerContext = context;
+}
+
+const kongTimingPlugin = `      - name: post-function
+        config:
+          access:
+            - |
+              if kong.request.get_header("x-atlas-timing") then
+                ngx.ctx.ATLAS_AFTER_PLUGINS = ngx.now() * 1000
+              end
+          log:
+            - |
+              local id = kong.request.get_header("x-atlas-timing")
+              if not id or not id:match("^%d%d%d$") then return end
+              local c = ngx.ctx
+              local function delta(finish, start)
+                return math.floor((finish or -1) - (start or 0))
+              end
+              kong.log.notice("ATLAS_PHASE ", id, " ",
+                delta(c.KONG_REWRITE_START, c.KONG_PROCESSING_START), " ",
+                c.KONG_REWRITE_TIME or -1, " ",
+                delta(c.KONG_ACCESS_START, c.KONG_REWRITE_ENDED_AT), " ",
+                c.KONG_ACCESS_TIME or -1, " ",
+                delta(c.ATLAS_AFTER_PLUGINS, c.KONG_ACCESS_START), " ",
+                delta(c.KONG_ACCESS_ENDED_AT, c.ATLAS_AFTER_PLUGINS), " ",
+                c.KONG_BALANCER_TIME or -1, " ",
+                c.KONG_PROXY_LATENCY or -1, " ",
+                c.balancer_data and c.balancer_data.try_count or -1, " ",
+                ngx.var.connection_requests or "-", "|",
+                ngx.var.upstream_connect_time or "-", "|",
+                ngx.var.upstream_header_time or "-", "|",
+                ngx.var.upstream_status or "-")
+`;
 const quote = value => `'${String(value).replaceAll("'", "''")}'`;
 async function sql(input) { return docker(['exec', '-e', 'PGPASSWORD=postgres', '-i', names.db, 'psql', '-X', '-qAt', '-U', 'supabase_admin', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1'], input, 'psql'); }
 function pass(label) { checks += 1; console.log(`PASS ${label}`); }
-async function api(path, { method = 'GET', token, body, key = anonKey } = {}) {
+async function api(path, { method = 'GET', token, body, key = anonKey, signal } = {}) {
   const response = await fetch(`http://127.0.0.1:${apiPort}${path}`, {
-    method,
+    method, signal,
     headers: { apikey: key, ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   const text = await response.text();
   let data;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  await diagnostic({kind:'http-status',status:response.status});
   return { status: response.status, data, text };
 }
 function denied(response, label, matcher = /PUBLIC_TOKEN_NOT_FOUND|permission denied|RESTAURANT_ACCESS_DENIED/i) {
@@ -87,11 +154,13 @@ function denied(response, label, matcher = /PUBLIC_TOKEN_NOT_FOUND|permission de
   pass(label);
 }
 async function createUser(email) {
+  gateOperation='auth-admin-create';
   const created = await api('/auth/v1/admin/users', { method: 'POST', key: serviceKey, token: serviceKey, body: { email, password, email_confirm: true } });
   assert.equal(created.status, 200, `create ${email}: ${created.text}`);
   return loginUser(email);
 }
 async function loginUser(email) {
+  gateOperation='auth-password-login';
   const login = await api('/auth/v1/token?grant_type=password', { method: 'POST', key: anonKey, body: { email, password } });
   assert.equal(login.status, 200, `password login ${email}: ${login.text}`);
   assert.ok(login.data.access_token && login.data.user?.id, `session missing for ${email}`);
@@ -121,7 +190,16 @@ async function startApp() {
     }
     if (url.pathname.startsWith('/auth/v1/') || url.pathname.startsWith('/rest/v1/')) {
       const body = ['GET', 'HEAD'].includes(request.method || '') ? undefined : request;
-      const upstream = await fetch(`http://127.0.0.1:${apiPort}${url.pathname}${url.search}`, { method: request.method, headers: request.headers, body, ...(body ? { duplex: 'half' } : {}) });
+      let upstream;
+      try { upstream = await fetch(`http://127.0.0.1:${apiPort}${url.pathname}${url.search}`, { method: request.method, headers: request.headers, body, ...(body ? { duplex: 'half' } : {}) }); }
+      catch {
+        // Forced browser termination may cancel an in-flight request while the
+        // disposable stack is being torn down. Keep this test-only server from
+        // leaking an unhandled fetch rejection during cleanup.
+        if (!response.headersSent) response.writeHead(502, { 'cache-control': 'no-store' });
+        response.end();
+        return;
+      }
       response.writeHead(upstream.status, Object.fromEntries([...upstream.headers].filter(([key]) => !['connection', 'transfer-encoding'].includes(key))));
       response.end(Buffer.from(await upstream.arrayBuffer()));
       return;
@@ -138,6 +216,7 @@ async function startApp() {
 async function clean() {
   if (cleaned) return;
   cleaned = true;
+  if (kongProbe && !localDockerContext) return;
   if (appServer) await new Promise(resolveClosed => appServer.close(resolveClosed));
   for (const name of [names.kong, names.rest, names.auth, `${tag}-mail`, names.db]) await command(['rm', '-f', name]);
   await command(['network', 'rm', names.network]);
@@ -148,9 +227,12 @@ process.on('SIGTERM', () => clean().finally(() => process.exit(0)));
 
 async function startStack() {
   apiPort = await port();
+  if (kongProbe) directRestPort = await port();
   kongFile = join(tmpdir(), `${tag}.kong.yml`);
-  await writeFile(kongFile, `\n_format_version: \"1.1\"\nservices:\n  - name: auth\n    url: http://auth:9999/\n    routes:\n      - name: auth-route\n        strip_path: true\n        paths: [/auth/v1/]\n    plugins: [{ name: cors }]\n  - name: rest\n    url: http://rest:3000/\n    routes:\n      - name: rest-route\n        strip_path: true\n        paths: [/rest/v1/]\n    plugins: [{ name: cors }]\n`);
-  await docker(['network', 'create', names.network]);
+  const restPlugins = kongProbe ? '    plugins:\n      - name: cors\n' + kongTimingPlugin : '    plugins: [{ name: cors }]\n';
+  await writeFile(kongFile, `\n_format_version: \"1.1\"\nservices:\n  - name: auth\n    url: http://auth:9999/\n    routes:\n      - name: auth-route\n        strip_path: true\n        paths: [/auth/v1/]\n    plugins: [{ name: cors }]\n  - name: rest\n    url: http://rest:3000/\n    routes:\n      - name: rest-route\n        strip_path: true\n        paths: [/rest/v1/]\n${restPlugins}`);
+  // Docker Desktop does not publish host ports from an internal bridge.
+  await docker(['network', 'create', ...(kongProbe ? ['--opt', 'com.docker.network.bridge.enable_ip_masquerade=false'] : []), names.network]);
   await docker(['run', '-d', '--rm', '--name', names.db, '--network', names.network, '--network-alias', 'db', '-e', 'POSTGRES_USER=supabase_admin', '-e', 'POSTGRES_PASSWORD=postgres', '-e', 'POSTGRES_DB=postgres', '-e', `JWT_SECRET=${secret}`, '-e', 'JWT_EXP=3600', 'public.ecr.aws/supabase/postgres:15.8.1.085']);
   for (let attempt = 0; attempt < 90; attempt += 1) {
     const ready = await command(['exec', names.db, 'pg_isready', '-h', '127.0.0.1', '-U', 'supabase_admin', '-d', 'postgres']);
@@ -176,6 +258,12 @@ async function startStack() {
     gatePhase = 'canonical-migration-replay';
     await sql(source);
   }
+  if (process.env.AVENIQ_KITCHEN_PRINT_CANDIDATES === '1') {
+    const candidates = (await readdir(join(root, 'supabase/kitchen-print-candidates'))).filter(file => /^\d{14}_[a-z0-9_]+\.sql$/.test(file)).sort();
+    assert.ok(candidates.length, 'Explicit printing gate requires candidate files');
+    for (const file of candidates) await sql(await readFile(join(root, 'supabase/kitchen-print-candidates', file), 'utf8'));
+    pass('explicit local printing candidate replay (' + candidates.length + ' candidates)');
+  }
   await sql("alter role authenticator password 'postgres'; alter role supabase_auth_admin password 'postgres';");
   pass(`fresh canonical replay (${migrations.length} migrations; initial-owner migration fault rollback verified)`);
   if (emailCapture) {
@@ -183,16 +271,35 @@ async function startStack() {
     await docker(['run', '-d', '--name', `${tag}-mail`, '--network', names.network, '--network-alias', 'mail', '-p', `127.0.0.1:${mailPort}:8025`, 'public.ecr.aws/supabase/mailpit:v1.31.3']);
   }
   await docker(['run', '-d', '--name', names.auth, '--network', names.network, '--network-alias', 'auth', '-e', 'GOTRUE_API_HOST=0.0.0.0', '-e', 'GOTRUE_API_PORT=9999', '-e', 'GOTRUE_DB_DRIVER=postgres', '-e', 'GOTRUE_DB_DATABASE_URL=postgresql://supabase_auth_admin:postgres@db:5432/postgres', '-e', `GOTRUE_JWT_SECRET=${secret}`, '-e', `GOTRUE_JWT_KEYS=${jwtKeys}`, '-e', 'GOTRUE_JWT_AUD=authenticated', '-e', 'GOTRUE_JWT_DEFAULT_GROUP_NAME=authenticated', '-e', `GOTRUE_JWT_ISSUER=http://127.0.0.1:${apiPort}/auth/v1`, '-e', `API_EXTERNAL_URL=http://127.0.0.1:${apiPort}/auth/v1`, '-e', 'GOTRUE_JWT_EXP=3600', '-e', 'GOTRUE_JWT_ADMIN_ROLES=service_role', '-e', 'GOTRUE_SITE_URL=http://127.0.0.1', '-e', emailCapture ? 'GOTRUE_URI_ALLOW_LIST=http://127.0.0.1:*/join/*' : 'GOTRUE_URI_ALLOW_LIST=http://127.0.0.1', '-e', 'GOTRUE_DISABLE_SIGNUP=false', '-e', `GOTRUE_MAILER_AUTOCONFIRM=${!emailCapture}`, ...(emailCapture ? ['-e', 'GOTRUE_SMTP_HOST=mail', '-e', 'GOTRUE_SMTP_PORT=1025', '-e', 'GOTRUE_SMTP_ADMIN_EMAIL=local@example.test', '-e', 'GOTRUE_SMTP_SENDER_NAME=Aveniq local', '-e', 'GOTRUE_SMTP_MAX_FREQUENCY=1s', '-e', 'GOTRUE_RATE_LIMIT_EMAIL_SENT=100', '-e', 'GOTRUE_MAILER_URLPATHS_CONFIRMATION=/auth/v1/verify', '-e', 'GOTRUE_MAILER_URLPATHS_RECOVERY=/auth/v1/verify', '-e', 'GOTRUE_MAILER_URLPATHS_INVITE=/auth/v1/verify', '-e', 'GOTRUE_MAILER_URLPATHS_EMAIL_CHANGE=/auth/v1/verify'] : []), '-e', 'GOTRUE_EXTERNAL_EMAIL_ENABLED=true', '-e', 'GOTRUE_MAILER_OTP_EXP=3600', '-e', 'GOTRUE_PASSWORD_MIN_LENGTH=8', 'public.ecr.aws/supabase/gotrue:v2.196.0']);
-  await docker(['run', '-d', '--name', names.rest, '--network', names.network, '--network-alias', 'rest', '-e', 'PGRST_DB_URI=postgresql://authenticator:postgres@db:5432/postgres', '-e', 'PGRST_DB_SCHEMAS=public,graphql_public', '-e', 'PGRST_DB_ANON_ROLE=anon', '-e', 'PGRST_DB_EXTRA_SEARCH_PATH=public,extensions', '-e', 'PGRST_DB_MAX_ROWS=1000', '-e', `PGRST_JWT_SECRET=${JSON.stringify({ keys: JSON.parse(jwtKeys) })}`, '-e', 'PGRST_JWT_AUD=authenticated', 'public.ecr.aws/supabase/postgrest:v16.2']);
-  await docker(['create', '--name', names.kong, '--network', names.network, '-p', `127.0.0.1:${apiPort}:8000`, '-e', 'KONG_DATABASE=off', '-e', 'KONG_DECLARATIVE_CONFIG=/home/kong/kong.yml', '-e', 'KONG_PLUGINS=cors', 'public.ecr.aws/supabase/kong:2.8.1']);
+  const directRest = kongProbe ? ['-p', `127.0.0.1:${directRestPort}:3000`] : [];
+  await docker(['run', '-d', '--name', names.rest, '--network', names.network, '--network-alias', 'rest', ...directRest, '-e', 'PGRST_DB_URI=postgresql://authenticator:postgres@db:5432/postgres', '-e', 'PGRST_DB_SCHEMAS=public,graphql_public', '-e', 'PGRST_DB_ANON_ROLE=anon', '-e', 'PGRST_DB_EXTRA_SEARCH_PATH=public,extensions', '-e', 'PGRST_DB_MAX_ROWS=1000', '-e', `PGRST_JWT_SECRET=${JSON.stringify({ keys: JSON.parse(jwtKeys) })}`, '-e', 'PGRST_JWT_AUD=authenticated', 'public.ecr.aws/supabase/postgrest:v16.2']);
+  if (kongProbe) {
+    const restIp = await docker(['inspect', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', names.rest]);
+    assert.match(restIp, /^(?:\d{1,3}\.){3}\d{1,3}$/);
+    // Statistically compare the same RPC and plugins with no hostname lookup in Kong's upstream target.
+    const config = await readFile(kongFile, 'utf8');
+    await writeFile(kongFile, config + `  - name: rest-ip\n    url: http://${restIp}:3000/\n    routes:\n      - name: rest-ip-route\n        strip_path: true\n        paths: [/atlas-rest-ip/]\n${restPlugins}`);
+  }
+  const kongPlugins = kongProbe ? ['-e', 'KONG_PLUGINS=cors,post-function', '-e', 'KONG_LOG_LEVEL=notice', '-e', 'KONG_PROXY_ACCESS_LOG=off', '-e', 'KONG_ANONYMOUS_REPORTS=off'] : ['-e', 'KONG_PLUGINS=cors'];
+  await docker(['create', '--name', names.kong, '--network', names.network, '-p', `127.0.0.1:${apiPort}:8000`, '-e', 'KONG_DATABASE=off', '-e', 'KONG_DECLARATIVE_CONFIG=/home/kong/kong.yml', ...kongPlugins, 'public.ecr.aws/supabase/kong:2.8.1']);
   await docker(['cp', kongFile, `${names.kong}:/home/kong/kong.yml`]);
   await docker(['start', names.kong]);
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const health = await fetch(`http://127.0.0.1:${apiPort}/rest/v1/`).catch(() => null);
-    if (health && health.status < 500) break;
-    if (attempt === 59) throw new Error('Kong/PostgREST did not become ready');
-    await new Promise(resolveWait => setTimeout(resolveWait, 500));
+  gatePhase='dependency-readiness';
+  // Node-only controlled startup fault hook: generated names only, no credentials.
+  if(beforeReadiness)await beforeReadiness({authContainer:names.auth,apiOrigin:`http://127.0.0.1:${apiPort}`});
+  for(const service of ['rest','auth',...(emailCapture?['mail']:[])]) {
+    gateOperation=service+'-readiness';
+    await waitForLocalService({service,onAttempt:event=>diagnostic({kind:'readiness',...event}),probe:async timeout=>{
+      const signal=AbortSignal.timeout(timeout);
+      if(service==='mail'){
+        const r=await fetch(`http://127.0.0.1:${mailPort}/api/v1/messages`,{signal});
+        const data=await r.json();return {status:r.status,ready:r.ok&&Array.isArray(data?.messages)};
+      }
+      const r=await api(service==='auth'?'/auth/v1/admin/users?page=1&per_page=1':'/rest/v1/restaurants?select=id&limit=1',{key:serviceKey,token:serviceKey,signal});
+      return {status:r.status,ready:r.status===200&&(service==='auth'?Array.isArray(r.data?.users):Array.isArray(r.data))};
+    }});
   }
+
 }
 
 async function verifyApi() {
@@ -202,15 +309,19 @@ async function verifyApi() {
   assert.ok(sake && tables.length >= 2 && item, 'Sake Street fresh seed is incomplete');
   pass('Sake Street seed is present');
   const owner = await createUser('owner@local.integration');
+  gateOperation='initial-owner-empty-membership';
   assert.equal((await sql(`select count(*) from public.restaurant_staff where restaurant_id=${quote(sake)} and role='owner';`)).trim(), '0');
   const bootstrapArgs = ['scripts/bootstrap-initial-owner.mjs', '--email', 'owner@local.integration', '--restaurant-slug', 'sake-street', '--allow-local'];
   const bootstrapEnv = { AVENIQ_SUPABASE_URL: `http://127.0.0.1:${apiPort}`, AVENIQ_SUPABASE_SERVICE_ROLE_KEY: serviceKey };
+  gateOperation='initial-owner-dry-run';
   const bootstrapDryRun = await node([...bootstrapArgs, '--dry-run'], bootstrapEnv);
+  await diagnostic({kind:'bootstrap-cli',exitCode:bootstrapDryRun.code,code:/^(INITIAL_OWNER_[A-Z_]+(?: status=\d+)?|PLATFORM_ADMIN_CONFLICT)$/.test(bootstrapDryRun.stderr.trim())?bootstrapDryRun.stderr.trim():'none-or-other'});
   assert.equal(bootstrapDryRun.code, 0, bootstrapDryRun.stderr || bootstrapDryRun.stdout);
   assert.match(bootstrapDryRun.stdout, /"status":"dry_run"/);
   assert.equal((await sql(`select count(*) from public.restaurant_staff where restaurant_id=${quote(sake)};`)).trim(), '0');
   assert.doesNotMatch(`${bootstrapDryRun.stdout}${bootstrapDryRun.stderr}`, new RegExp(password));
   pass('initial owner bootstrap dry run via local GoTrue/PostgREST');
+  gateOperation='initial-owner-bind';
   const bootstrap = await node(bootstrapArgs, bootstrapEnv);
   assert.equal(bootstrap.code, 0, bootstrap.stderr || bootstrap.stdout);
   assert.match(bootstrap.stdout, /"action":"owner_bound"/);
@@ -315,15 +426,44 @@ async function verifyApi() {
   await sql(`insert into public.restaurants(id,name,slug,status) values (${quote(foreign)},'Foreign gate tenant',${quote(`foreign-${foreign}`)},'active'); insert into public.tables(id,restaurant_id,table_number,table_name,local_id,name,table_token) values (${quote(foreignTable)},${quote(foreign)},1,'Foreign','foreign','Foreign',${quote(randomUUID())}); insert into public.restaurant_staff(restaurant_id,user_id,role) values (${quote(foreign)},${quote(outsider.id)},'owner');`);
   const foreignIssue = await api('/rest/v1/rpc/issue_public_qr_table_token', { method: 'POST', token: outsider.token, body: { p_restaurant_id: foreign, p_table_id: foreignTable, p_expires_at: null } }); assert.equal(foreignIssue.status, 200, foreignIssue.text);
   denied(await status(foreignIssue.data.token, placed.data.id), 'cross-tenant/token access denied', /PUBLIC_ORDER_NOT_FOUND/);
-  return { owner, kitchen, cashier, token: current.data.token, orderId: placed.data.id, restaurantId: sake };
+  return { owner, kitchen, cashier, token: current.data.token, orderId: placed.data.id, restaurantId: sake, tables, item };
 }
 
 export async function runLocalGate(options = {}) {
+  kongProbe = typeof options.afterKongTraceSetup === 'function';
+  if (kongProbe) {
+    assert.equal(options.emailCapture, undefined, 'Kong probe uses the four pinned local images');
+    await prepareKongProbe();
+  }
   emailCapture = options.emailCapture === true;
+  diagnosticAction=typeof options.onDiagnostic==='function'?options.onDiagnostic:null;
+  beforeReadiness=typeof options.beforeReadiness==='function'?options.beforeReadiness:null;
   try {
     await startStack();
     gatePhase = 'api-contracts';
     const state = await verifyApi();
+    if (kongProbe) {
+      gatePhase = 'local-kong-diagnostics';
+      await options.afterKongTraceSetup({
+        api, sql, state, anonKey,
+        gateway: `http://127.0.0.1:${apiPort}`,
+        directRest: `http://127.0.0.1:${directRestPort}`,
+        readKongTimingLines: async () => {
+          const result = await command(['logs', '--tail', '300', names.kong]);
+          assert.equal(result.code, 0, 'Cannot read disposable Kong diagnostics');
+          return (result.stdout + '\n' + result.stderr).split(/\r?\n/).map(line => {
+            const match = /ATLAS_PHASE (\d{3} (?:-?\d+ ){9}-?\d+\|[\d.,:| -]+?)(?: while logging request)?(?:, client:|$)/.exec(line);
+            return match?.[1];
+          }).filter(Boolean);
+        },
+        checkKongDns: async () => (await command(['exec', names.kong, 'getent', 'hosts', 'rest'])).code === 0,
+      });
+    }
+    if (typeof options.afterApiVerification === 'function') {
+      gatePhase = 'local-operational-scenario';
+      const expiredOwnerToken = sign({ role: 'authenticated', sub: state.owner.id, exp: Math.floor(Date.now() / 1000) - 120 });
+      await options.afterApiVerification({ api, sql, state, expiredOwnerToken });
+    }
     gatePhase = 'frontend-build';
     await startApp();
     gatePhase = 'local-browser-channel';
@@ -353,8 +493,15 @@ export async function runLocalGate(options = {}) {
     console.log(`COMPLETED ${JSON.stringify({ appUrl: `http://127.0.0.1:${appPort}`, apiUrl: `http://127.0.0.1:${apiPort}`, checks })}`);
     return browserState;
   } catch (error) {
+    await diagnostic({kind:'failure',errorName:['AssertionError','TypeError','Error'].includes(error?.name)?error.name:'other'}).catch(()=>{});
     const safeCode = ['ENOENT', 'EACCES', 'EPERM', 'ECONNREFUSED'].includes(error?.code) ? error.code : 'REJECTED';
-    throw new Error(`LOCAL_SUPABASE_GATE_FAILED phase=${gatePhase} code=${safeCode}`);
+    const lastHttp = [...diagnosticEvents].reverse().find(e=>e.kind==='http-status');
+    const lastCli = [...diagnosticEvents].reverse().find(e=>e.kind==='bootstrap-cli');
+    let state = null;
+    try {state=JSON.parse(await sql("select json_build_object('auth_users',(select count(*) from auth.users),'staff',(select count(*) from public.restaurant_staff),'claims',(select count(*) from public.initial_owner_bootstrap_claims))"));}catch{}
+    const failure={phase:gatePhase,operation:gateOperation,code:safeCode,lastHttpStatus:lastHttp?.status??null,childExit:lastCli?.exitCode??null,childCode:lastCli?.code??null,state,events:diagnosticEvents};
+    console.error('LOCAL_GATE_FAILURE_DIAGNOSTIC '+JSON.stringify(failure));
+    throw new Error(`LOCAL_SUPABASE_GATE_FAILED phase=${gatePhase} code=${safeCode} operation=${gateOperation}`);
   } finally {
     if ((!holds && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) || !completed) await clean();
   }
