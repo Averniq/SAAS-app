@@ -117,6 +117,10 @@
     {
       "filename": "20261102121342_invitation_acceptance_recovery.sql",
       "sha256": "380d217c1dbb9e71a5b1ce9027299fe2e2140985dd8883d8b92bad0574976ecf"
+    },
+    {
+      "filename": "20261217140446_customer_qr_receipt.sql",
+      "sha256": "501a2f68ddd6c9e58de9c64a3d68b4934c6cf410e3b8ff90af0e49d7442a72c1"
     }
   ],
   "printingCandidates": [

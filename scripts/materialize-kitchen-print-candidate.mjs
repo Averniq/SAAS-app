@@ -48,7 +48,7 @@ export async function materializeKitchenCandidate({
   )
     throw Error("Unapproved baseline");
   const integration = JSON.parse(await readFile(path.join(root, 'supabase/p2-inv-07-test-inventory.json'), 'utf8'));
-  if (integration.status !== 'local-integration-test-inventory' || integration.canonicalChain.length !== 28 ||
+  if (integration.status !== 'local-integration-test-inventory' || integration.canonicalChain.length !== 29 ||
       JSON.stringify(integration.canonicalChain.slice(0,24)) !== JSON.stringify(manifest.canonicalChain))
     throw Error('Unapproved integration inventory');
   const actual = (await (await import('node:fs/promises')).readdir(path.join(root,'supabase/migrations'))).filter(x=>x.endsWith('.sql')).sort();

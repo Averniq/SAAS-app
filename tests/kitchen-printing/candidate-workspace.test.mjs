@@ -50,7 +50,7 @@ test("verify and copy exactly the canonical baseline", async () => {
       ports: { api: await freePort(), db: await freePort() },
       candidateFiles: [],
     });
-    assert.equal(m.canonical.length, 28);
+    assert.equal(m.canonical.length, 29);
     assert.ok(m.canonical.some(x=>x.filename==='20261029124610_authoritative_order_payment_summaries.sql'));
     assert.equal(m.candidates.length, 0);
   } finally {

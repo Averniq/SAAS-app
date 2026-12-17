@@ -24,8 +24,8 @@ async function fixture(names, action) {
   }
 }
 
-test('combined 28-migration chain is ordered and never replays present Staff migrations', async () => {
-  assert.equal(actual.length, 28);
+test('combined 29-migration chain is ordered and never replays present Staff migrations', async () => {
+  assert.equal(actual.length, 29);
   await fixture([...actual].reverse(), async path => {
     const applied = [];
     const result = await replayPaymentSummaryMigrations({ root: path, sql: async source => applied.push(source),
@@ -33,12 +33,12 @@ test('combined 28-migration chain is ordered and never replays present Staff mig
     assert.deepEqual(applied, actual.map(name => `-- ${name}`));
     assert.deepEqual(result.canonical, actual);
     assert.deepEqual(result.compatibility, []);
-    assert.equal(new Set(result.applied).size, 28);
+    assert.equal(new Set(result.applied).size, 29);
   });
 });
 
 test('original P1-02 23-file baseline loads Staff compatibility exactly once', async () => {
-  const legacy = actual.filter(name => ![staff, transport, lifecycle, "20261030122932_order_cancellation_audit.sql", "20261102121342_invitation_acceptance_recovery.sql"].includes(name));
+  const legacy = actual.filter(name => !["20261217140446_customer_qr_receipt.sql", staff, transport, lifecycle, "20261030122932_order_cancellation_audit.sql", "20261102121342_invitation_acceptance_recovery.sql"].includes(name));
   assert.equal(legacy.length, 23);
   await fixture(legacy, async path => {
     const applied = [], loaded = [];

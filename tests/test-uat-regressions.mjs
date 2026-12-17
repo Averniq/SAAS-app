@@ -97,6 +97,7 @@ test('all 27 accepted inventory pins remain byte-for-byte equivalent before invi
   const prior=JSON.parse(execFileSync('git',['show','cd858dfe3add827b29af7a45be7735f7e150347c:supabase/p2-sec-05-test-inventory.json'],{encoding:'utf8',windowsHide:true}));
   assert.deepEqual(integration.canonicalChain.slice(0,27),prior.canonicalChain);
   assert.deepEqual(integration.printingCandidates,prior.printingCandidates);
-  assert.equal(integration.canonicalChain.length,28);
+  assert.equal(integration.canonicalChain.length,29);
+  assert.equal(integration.canonicalChain[28].filename,'20261217140446_customer_qr_receipt.sql');
   assert.equal(integration.canonicalChain[27].filename,'20261102121342_invitation_acceptance_recovery.sql');
 });
