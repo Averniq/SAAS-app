@@ -41,7 +41,7 @@ function fixture(storage = new Map()) {
     console: { error() {} }, window: { TableOrderCloud: {} }
   });
   const names = ['isCanonicalPublicOrderRoute', 'publicOrderDraftStorageKey', 'publicOrderTrackingStorageKey',
-    'persistPublicOrderTracking', 'restorePublicOrderTracking', 'createPublicOrderIdempotencyKey',
+    'currentDiningOrders', 'persistPublicOrderTracking', 'restorePublicOrderTracking', 'createPublicOrderIdempotencyKey',
     'isValidPublicOrderIdempotencyKey', 'publicOrderDraftNote', 'persistPublicOrderDraft', 'restorePublicOrderDraft',
     'clearPublicOrderDraft', 'reconcileCustomerOrder', 'normalizeCart', 'cartEntries', 'addToCart', 'submitOrder'];
   vm.runInContext(names.map(source).join('\n'), c);
@@ -208,7 +208,7 @@ test('truncated HTTP acknowledgement survives reload and a later poll catches up
       if (!orders.has(payload.p_idempotency_key)) orders.set(payload.p_idempotency_key, snapshot);
       const recorded = orders.get(payload.p_idempotency_key);
       sendJson(response, { id: recorded.id, order_number: recorded.order_number }, submissions.length === 1);
-    } else if (request.url === '/rest/v1/rpc/get_public_qr_order_status') {
+    } else if (request.url === '/rest/v1/rpc/get_public_qr_receipt') {
       statusReads.push(payload);
       sendJson(response, snapshot, statusReads.length <= 2);
     } else {
@@ -272,7 +272,7 @@ test('truncated HTTP acknowledgement survives reload and a later poll catches up
   assert.equal(order.customerStatusError, '');
   assert.equal(c.customerStatusError, '');
   assert.equal(statusReads.length, 3);
-  assert.ok(statusReads.every(read => read.p_order_id === order.cloudId && read.p_token === c.lockedTableToken));
+  assert.ok(statusReads.every(read => read.p_request_key === order.idempotencyKey && read.p_order_id === order.cloudId && read.p_token === c.lockedTableToken));
   assert.equal(submissions.length, 2, 'polling must never replay a mutation');
 });
 

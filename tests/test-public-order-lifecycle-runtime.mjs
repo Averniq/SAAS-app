@@ -13,7 +13,7 @@ function source(name) {
   return app.slice(start, end);
 }
 const functions = ['isCanonicalPublicOrderRoute', 'publicOrderDraftStorageKey',
-  'publicOrderTrackingStorageKey', 'persistPublicOrderTracking', 'restorePublicOrderTracking',
+  'publicOrderTrackingStorageKey', 'currentDiningOrders', 'persistPublicOrderTracking', 'restorePublicOrderTracking',
   'createPublicOrderIdempotencyKey', 'isValidPublicOrderIdempotencyKey',
   'publicOrderDraftNote', 'persistPublicOrderDraft', 'restorePublicOrderDraft',
   'clearPublicOrderDraft', 'reconcileCustomerOrder', 'submitOrder'];

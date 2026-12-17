@@ -1,0 +1,38 @@
+begin;
+set local plpgsql.check_asserts=on;
+do $$
+declare r uuid; u uuid; t uuid; t2 uuid; i uuid; qr text; qr2 text; items jsonb; a uuid; b uuid; k uuid:=gen_random_uuid(); k2 uuid:=gen_random_uuid(); denied boolean:=false;
+begin
+select id into strict r from public.restaurants where slug='sake-street';
+select user_id into strict u from public.restaurant_staff s join auth.users x on x.id=s.user_id where s.restaurant_id=r and x.email='rehearsal-owner@example.invalid' and s.role='owner' and s.is_active;
+select id into strict t from public.tables where restaurant_id=r and table_number='1';
+select id into strict t2 from public.tables where restaurant_id=r and table_number='2';
+select id into strict i from public.menu_items where restaurant_id=r and is_active and is_available and not sold_out order by sort_order,id limit 1;
+perform set_config('request.jwt.claim.sub',u::text,true);perform set_config('request.jwt.claim.role','authenticated',true);execute 'set local role authenticated';
+qr:=public.issue_public_qr_table_token(r,t,null)->>'token';
+qr2:=public.issue_public_qr_table_token(r,t2,null)->>'token';
+items:=jsonb_build_array(jsonb_build_object('menu_item_id',i,'quantity',1,'options','[]'::jsonb));
+execute 'reset role';perform set_config('request.jwt.claim.sub','',true);perform set_config('request.jwt.claim.role','anon',true);execute 'set local role anon';
+a:=(public.submit_public_qr_order(qr,items,'Synthetic','',k)->>'id')::uuid;
+b:=(public.submit_public_qr_order(qr2,items,'Synthetic','',k2)->>'id')::uuid;
+assert a<>b;
+assert public.get_public_qr_receipt(qr,a,k)->>'paid_cents'='0';
+begin perform public.get_public_qr_receipt(qr,a,k2); raise exception 'wrong key accepted'; exception when raise_exception then assert sqlerrm='PUBLIC_ORDER_NOT_FOUND'; end;
+begin perform public.get_public_qr_receipt(qr2,a,k); raise exception 'wrong token accepted'; exception when raise_exception then assert sqlerrm='PUBLIC_ORDER_NOT_FOUND'; end;
+begin perform public.get_public_qr_order_status(qr,b); exception when raise_exception then denied:=true; end;
+assert denied;
+execute 'reset role';perform set_config('request.jwt.claim.sub',u::text,true);perform set_config('request.jwt.claim.role','authenticated',true);execute 'set local role authenticated';
+perform public.update_restaurant_order_status(r,a,'Preparing',null);
+perform public.update_restaurant_order_status(r,a,'Ready',null);
+perform public.update_restaurant_order_status(r,a,'Served',null);
+perform public.record_authoritative_payment(r,a,1,'Cash','synthetic','',gen_random_uuid());
+assert public.get_public_qr_receipt(qr,a,k)->>'paid_cents'='1';
+assert public.get_public_qr_receipt(qr,a,k)->>'settled_at' is null;
+perform public.record_authoritative_payment(r,a,(public.get_public_qr_receipt(qr,a,k)->>'total_cents')::integer-1,'Cash','synthetic','',gen_random_uuid());
+assert public.get_public_qr_receipt(qr,a,k)->>'settled_at' is not null;
+assert public.update_restaurant_order_status(r,b,'Cancelled','Synthetic second table rehearsal')->>'status'='cancelled';
+execute 'reset role';
+assert (select status='completed' and table_id=t from public.orders where id=a);
+assert (select status='cancelled' and table_id=t2 from public.orders where id=b);
+end $$;
+rollback;

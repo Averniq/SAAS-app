@@ -429,7 +429,7 @@
   async function request(path, options = {}) {
     if (!config.url || !config.publishableKey) throw new Error("Supabase configuration is missing.");
     const { accessToken, ...fetchOptions } = options;
-    const publicRequest = /^rpc\/(get_public_qr_order_context|submit_public_qr_order|get_public_qr_order_status)$/.test(path);
+    const publicRequest = /^rpc\/(get_public_qr_order_context|submit_public_qr_order|get_public_qr_order_status|get_public_qr_receipt)$/.test(path);
     const token = publicRequest ? config.publishableKey : accessToken || activeAccessToken();
     const init = { ...fetchOptions, headers: {
       "Content-Type": "application/json", ...(options.headers || {}),
@@ -979,6 +979,15 @@
   }
   function getPublicQrOrderContext(token) { return request("rpc/get_public_qr_order_context", { method: "POST", body: JSON.stringify({ p_token: token }) }); }
   function submitPublicQrOrder(token, items, note, customerName, idempotencyKey) { return request("rpc/submit_public_qr_order", { method: "POST", body: JSON.stringify({ p_token: token, p_items: items, p_note: note || "", p_customer_name: customerName || "", p_idempotency_key: idempotencyKey }) }); }
+  function getCustomerReceipt(token, orderId, key) {
+    // Older tracking records have no submission proof. Keep their kitchen-only view.
+    if (!key) return getPublicQrOrderStatus(token, orderId);
+    return request("rpc/get_public_qr_receipt", {
+      method: "POST",
+      body: JSON.stringify({ p_token: token, p_order_id: orderId, p_request_key: key })
+    });
+  }
+
   function getPublicQrOrderStatus(token, orderId) { return request("rpc/get_public_qr_order_status", { method: "POST", body: JSON.stringify({ p_token: token, p_order_id: orderId }) }); }
 
   async function checkConnection() {
@@ -1099,11 +1108,11 @@
     }
     // A failed read after acknowledgement must never become an uncertain write.
     let snapshot = null;
-    try { snapshot = await getPublicQrOrderStatus(token, result.id); } catch { /* Polling recovers amounts. */ }
+    try { snapshot = await getCustomerReceipt(token, result.id, order.idempotencyKey); } catch { /* Polling recovers amounts. */ }
     return { id: result.id, number: Number(result.order_number), snapshot };
   }
 
-  async function loadCustomerOrderStatus(orderId) { return getPublicQrOrderStatus(routeContext().token, orderId); }
+  async function loadCustomerOrderStatus(orderId, requestKey) { return getCustomerReceipt(routeContext().token, orderId, requestKey); }
 
   async function loadOrders(restaurantId, { kitchenOnly = false } = {}) {
     const session = await getSession();

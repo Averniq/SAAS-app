@@ -48,7 +48,7 @@ try{
    if(baseline&&['/app.js','/supabase-client.js'].includes(path)){res.writeHead(200,{'content-type':'application/javascript','cache-control':'no-store'});res.end(path==='/app.js'?appSource:clientSource);return}
    let body;if(!['GET','HEAD'].includes(req.method)){const chunks=[];for await(const c of req)chunks.push(c);body=Buffer.concat(chunks)}
    if(path.endsWith('/submit_public_qr_order')&&body){const b=JSON.parse(body);requests.push({items:b.p_items,note:b.p_note,customerName:b.p_customer_name,key:b.p_idempotency_key})}
-   if(path.endsWith('/get_public_qr_order_status')&&mode!=='normal'){
+   if((path.endsWith('/get_public_qr_order_status')||path.endsWith('/get_public_qr_receipt'))&&mode!=='normal'){
     const b=JSON.parse(body);if(!faultOrder||b.p_order_id===faultOrder){if(mode==='fail'){res.writeHead(503,{'content-type':'application/json'});res.end('{"message":"controlled QA snapshot unavailable"}');return}if(mode==='stall'){stalledResponses.push({res,orderId:b.p_order_id});res.on('close',()=>{abortedStalls++});res.writeHead(200,{'content-type':'application/json'});res.write(' ');return}}
    }
    const upstream=await fetch(appUrl+req.url,{method:req.method,headers:req.headers,body,redirect:'manual'});

@@ -957,9 +957,13 @@ function publicOrderTrackingStorageKey() {
 
 function persistPublicOrderTracking(trackedOrders = state.orders) {
   if (!isCanonicalPublicOrderRoute()) return;
-  const orders = trackedOrders.filter((order) => order.customerTracked && order.cloudId).slice(0, 5).map((order) => ({
+  const recent = trackedOrders.filter(order => order.customerTracked && order.cloudId &&
+    Date.parse(order.createdAt) > Date.now() - 86400000);
+  const orders = currentDiningOrders(recent).map((order) => ({
     id: order.id, cloudId: order.cloudId, number: order.number, tableId: order.tableId,
     status: order.status, createdAt: order.createdAt, createdLabel: order.createdLabel,
+    visitEnd: order.receipt?.settledAt || order.visitEnd,
+    idempotencyKey: order.idempotencyKey, customerHidden: order.customerHidden,
     total: order.total, items: order.items, customerAmountsPending: order.customerAmountsPending, cloudStatus: "synced", customerTracked: true
   }));
   if (orders.length) sessionStorage.setItem(publicOrderTrackingStorageKey(), JSON.stringify(orders));
@@ -972,7 +976,7 @@ function restorePublicOrderTracking() {
   try {
     const orders = JSON.parse(raw || "[]");
     if (!Array.isArray(orders)) return;
-    state.orders = orders.filter((order) => order && order.cloudId && order.customerTracked).map((order) => ({ ...order, items: order.items || [], customerAmountsPending: true }));
+    state.orders = orders.filter((order) => order && order.cloudId && order.customerTracked).map((order) => ({ ...order, receipt: null, restoring: true, items: order.items || [], customerAmountsPending: true }));
   } catch { /* A malformed tracking list must not hide a separate, valid pending draft. */ }
 }
 
@@ -1525,9 +1529,20 @@ function renderStaffSession() {
 
 function cloudSyncSummary() {
   const cloudOrders = state.orders.filter((order) => order.cloudId);
-  const openOrders = cloudOrders.filter((order) => !["Paid", "Cancelled"].includes(order.status));
   const time = lastCloudSyncAt ? timeLabel(lastCloudSyncAt) : "never";
-  return `Last sync ${time} · ${openOrders.length} open · ${cloudOrders.length} total`;
+  const prefix = `Last sync ${time}`;
+  if (!canRecordAuthoritativePayment() || (typeof activeView !== "undefined" && activeView === "kitchen")) {
+    const active = cloudOrders.filter(order => ["New", "Preparing", "Ready"].includes(order.status));
+    return `${prefix} · ${active.length} active · ${cloudOrders.length} total`;
+  }
+  // Other tables may not have hydrated balances. Never count an unverified
+  // Served order as an open bill just because service has ended.
+  const scoped = cloudOrders.some(order => order.status !== "Cancelled" && order.financialSyncUnavailable);
+  const orders = scoped ? cloudOrders.filter(order => order.tableId === selectedFrontTableId) : cloudOrders;
+  if (orders.some(order => order.status !== "Cancelled" && order.financialSyncUnavailable)) return prefix;
+  const open = orders.filter(order => order.status !== "Cancelled"
+    && (order.confirmedPayment?.paymentStatus !== "paid" || order.paymentAttempt));
+  return `${prefix} · ${open.length} open${scoped ? " at selected table" : ""} · ${cloudOrders.length} total`;
 }
 
 function setCloudSyncStatus(kind, label, detail = "") {
@@ -2199,15 +2214,52 @@ function openReviewOrder() {
 
 function trackedCustomerOrders() {
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-  return state.orders
+  const orders = state.orders
     .filter(
       (order) =>
         order.customerTracked &&
         order.tableId === selectedTableId &&
         new Date(order.createdAt).getTime() > cutoff
-    )
-    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-    .slice(0, 5);
+    );
+  return currentDiningOrders(orders);
+}
+
+// Only include this tab's tracked orders. A new round after the entire
+// preceding bill was settled starts a new visit, even after a page reload.
+function currentDiningOrders(orders) {
+  // Older clients did not persist proof of submission. Their kitchen cards
+  // must never enter the totals of a new, verifiable visit.
+  const scoped = orders.some(o => o.idempotencyKey) ? orders.filter(o => o.idempotencyKey) : orders;
+  const unique = [...new Map(scoped.map(o => [o.cloudId || o.id, o])).values()];
+  const visit = [];
+  let closedAt = 0;
+  for (const order of unique.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))) {
+    if (closedAt && Date.parse(order.createdAt) > closedAt) {
+      visit.length = 0;
+      closedAt = 0;
+    }
+    visit.push(order);
+    if (order.status === "Cancelled") continue;
+    // A stored timestamp can separate visits but can never certify payment.
+    const end = order.receipt?.settledAt || order.visitEnd;
+    closedAt = end ? Math.max(closedAt, end) : Infinity;
+  }
+  return visit.reverse();
+}
+
+function customerSessionSummary(orders) {
+  const bill = orders.filter(order => order.status !== "Cancelled");
+  if (!bill.length) return "";
+  const reliable = bill.every(o => !o.customerAmountsPending && !o.customerStatusError);
+  const verified = reliable && bill.every(o => o.receipt);
+  const cents = bill.reduce((sum, o) => sum + Math.round(orderTotal(o) * 100), 0);
+  const paid = verified ? bill.reduce((sum, o) => sum + o.receipt.paid, 0) : 0;
+  const label = !verified ? "Check with staff" : paid === cents && cents > 0 ? "Paid" : paid ? "Partially paid" : "Unpaid";
+  return `<section class="customer-session-summary" aria-label="Your orders on this device">
+    <div><span>Your orders on this device</span><strong>${reliable ? money(cents / 100) : "Updating…"}</strong></div>
+    <div><span>Payment status</span><strong>${label}</strong></div>
+    ${verified ? `<div><span>Remaining for these orders</span><strong>${money((cents - paid) / 100)}</strong></div>` : ""}
+  </section>`;
 }
 
 function customerStatusIndex(status) {
@@ -2229,7 +2281,8 @@ function scrollToCustomerOrderStatus() {
 function dismissTrackedCustomerOrder(orderId) {
   const order = state.orders.find((entry) => entry.id === orderId);
   if (!order) return;
-  order.customerTracked = false;
+  // Hiding the progress card must not remove a charge from the visit.
+  order.customerHidden = true;
   persistPublicOrderTracking();
   saveState();
   renderCustomerOrderStatus();
@@ -2237,7 +2290,7 @@ function dismissTrackedCustomerOrder(orderId) {
 
 function renderCustomerOrderStatus() {
   const panel = document.getElementById("customerOrderStatus");
-  const orders = trackedCustomerOrders();
+  const orders = trackedCustomerOrders().filter(order => !order.restoring);
   if (!orders.length) {
     panel.classList.add("hidden");
     panel.innerHTML = "";
@@ -2254,8 +2307,9 @@ function renderCustomerOrderStatus() {
       </div>
       <span class="customer-status-live">${customerStatusError ? "Reconnecting to kitchen..." : "Updates automatically every 5 seconds"}</span>
     </div>
+    ${customerSessionSummary(orders)}
     <div class="customer-status-list">
-      ${orders
+      ${orders.filter(order => !order.customerHidden)
         .map((order) => {
           const cancelled = order.status === "Cancelled";
           const currentIndex = customerStatusIndex(order.status);
@@ -2290,7 +2344,7 @@ function renderCustomerOrderStatus() {
               ${order.status === "Ready" ? `<p class="customer-status-callout">Your order is ready.</p>` : ""}
               ${order.cloudStatus !== "synced" ? `<p class="customer-status-warning">Live status is unavailable while this order is offline.</p>` : ""}
               <div class="customer-status-footer">
-                <span>${order.customerStatusError && order.cloudId ? "Waiting for connection" : finalStatus ? "Order complete" : "Kitchen is updating this order"}</span>
+                <span>${order.customerStatusError && order.cloudId ? "Waiting for connection" : finalStatus ? (cancelled ? "Order cancelled" : "Service complete") : "Kitchen is updating this order"}</span>
                 ${finalStatus ? `<button class="ghost-button" type="button" data-dismiss-customer-order="${escapeHtml(order.id)}">Hide</button>` : ""}
               </div>
             </article>
@@ -2317,6 +2371,13 @@ function reconcileCustomerOrder(order, status) {
       || !Number.isInteger(item.quantity) || item.quantity < 1)) return false;
   order.items = items;
   order.total = Math.round(items.reduce((sum, item) => sum + Math.round(item.price * 100) * item.quantity, 0)) / 100;
+  order.receipt = null;
+  const paid = status.paid_cents;
+  if (Number.isSafeInteger(paid) && paid >= 0 && paid <= status.total_cents &&
+      status.total_cents === Math.round(order.total * 100)) {
+    order.receipt = { paid, settledAt: paid === status.total_cents ? Date.parse(status.settled_at) || null : null };
+    if (Number.isFinite(Date.parse(status.created_at))) order.createdAt = status.created_at;
+  }
   order.customerAmountsPending = false;
   return true;
 }
@@ -2328,7 +2389,8 @@ function customerOrderAmount(order) {
 async function syncCustomerOrderStatuses() {
   if (customerStatusBusy || document.hidden || activeView !== "customer" || staffUser) return;
   const orders = trackedCustomerOrders().filter((order) => order.cloudId
-    && (order.customerAmountsPending || !["Served", "Paid", "Cancelled"].includes(order.status)));
+    && (order.customerAmountsPending || !["Served", "Paid", "Cancelled"].includes(order.status)
+      || (order.status === "Served" && order.idempotencyKey && !order.receipt?.settledAt)));
   if (!orders.length || !window.TableOrderCloud?.loadCustomerOrderStatus) return;
   const tableId = selectedTableId, token = lockedTableToken, generation = qrSessionGeneration;
   const isCurrent = () => activeView === "customer" && !staffUser && selectedTableId === tableId
@@ -2337,9 +2399,10 @@ async function syncCustomerOrderStatuses() {
   try {
     const results = await Promise.allSettled(orders.map(async (order) => {
       try {
-        const status = await window.TableOrderCloud.loadCustomerOrderStatus(order.cloudId, order.id, currentTable()?.token);
+        const status = await window.TableOrderCloud.loadCustomerOrderStatus(order.cloudId, order.idempotencyKey);
         if (!isCurrent() || !state.orders.includes(order) || !order.customerTracked) return;
         if (!status || status.id !== order.cloudId) throw new Error("Order status could not be verified.");
+        order.restoring = false;
         order.number = Number(status.order_number) || order.number;
         order.status = ({ new: "New", preparing: "Preparing", ready: "Ready", completed: "Served", cancelled: "Cancelled" })[status.status] || status.status || order.status;
         if (!reconcileCustomerOrder(order, status)) order.customerAmountsPending = true;
@@ -2352,14 +2415,13 @@ async function syncCustomerOrderStatuses() {
         throw error;
       } finally {
         if (isCurrent()) {
-          persistPublicOrderTracking();
-          saveState();
           renderCustomerOrderStatus();
           renderOrderConfirmation();
         }
       }
     }));
     if (!isCurrent()) return;
+    persistPublicOrderTracking();
     customerStatusError = results.find((result) => result.status === "rejected")?.reason?.message || "";
     renderCustomerOrderStatus();
   } finally {
@@ -2729,11 +2791,17 @@ function renderFrontDesk() {
   const tableList = document.getElementById("frontTableList");
   tableList.innerHTML = allTables()
     .map((table) => {
-      const count = openOrdersForTable(table.id).length;
+      const orders = openOrdersForTable(table.id);
+      const count = orders.length;
+      const cashier = canRecordAuthoritativePayment();
+      const verify = cashier && orders.some(order => order.financialSyncUnavailable || order.paymentAttempt);
+      const balance = cashier && !verify
+        ? orders.reduce((sum, order) => sum + (order.authoritativePaymentSummary?.remainingCents ?? paymentAmountCents(order)), 0) / 100
+        : tableTotal(table.id);
       return `
         <button class="table-button ${table.id === selectedFrontTableId ? "active" : ""}" data-front-table="${table.id}">
           ${escapeHtml(table.name)}
-          <p class="muted">${count} open order${count === 1 ? "" : "s"} - ${money(tableTotal(table.id))}</p>
+          <p class="muted">${verify ? "Check payment status" : `${count} open order${count === 1 ? "" : "s"} - ${money(balance)}${cashier && count ? " due" : ""}`}</p>
         </button>
       `;
     })
@@ -2789,8 +2857,7 @@ function renderInvoice() {
   panel.paymentFormContext = orders.length ? formContext : "";
   const financialUnavailable = orders.some((order) => order.financialSyncUnavailable);
   const hasPendingPayment = orders.some((order) => order.paymentAttempt);
-  const hasConfirmedPartial = !financialUnavailable && orders.some((order) => order.confirmedPayment?.paymentStatus === "partial");
-  const remainingCents = hasConfirmedPartial
+  const remainingCents = !financialUnavailable && !hasPendingPayment && canRecordAuthoritativePayment()
     ? orders.reduce((sum, order) => sum + (order.authoritativePaymentSummary?.remainingCents ?? paymentAmountCents(order)), 0)
     : null;
 
@@ -2834,13 +2901,15 @@ function renderInvoice() {
     <div class="line-row"><span>Total</span><strong>${money(total)}</strong></div>
     ${financialUnavailable ? '<p class="muted" role="alert">Payment balance unavailable. Orders are up to date; payment is blocked until balances can be verified.</p>' : ""}
     ${hasPendingPayment ? '<p class="muted" role="status">A payment attempt is awaiting confirmation. Retry uses the original payment details.</p>' : ""}
-    ${hasConfirmedPartial ? `<div class="line-row"><span>Remaining after confirmed payments</span><strong>${money(remainingCents / 100)}</strong></div>` : ""}
+    ${remainingCents !== null ? `
+      <div class="line-row invoice-paid"><span>Already paid</span><strong>${money((Math.round(total * 100) - remainingCents) / 100)}</strong></div>
+      <div class="line-row invoice-amount-due"><span>Amount due</span><strong>${money(remainingCents / 100)}</strong></div>` : ""}
     <div class="invoice-actions">
       <select id="paymentMethod" aria-label="Payment method"><option>Card</option><option>Cash</option><option>EFTPOS</option><option>Other</option></select>
       <input id="paymentReference" type="text" maxlength="80" placeholder="Reference (optional)" aria-label="Payment reference">
       <input id="paymentNote" type="text" maxlength="200" placeholder="Note (required for Other)" aria-label="Payment note">
-      <button class="primary-button" id="printInvoice">Print Invoice</button>
-      <button class="ghost-button" id="markPaid">${hasPendingPayment ? "Retry payment confirmation" : "Record payment"}</button>
+      <button class="ghost-button" id="printInvoice">Print Invoice</button>
+      <button class="primary-button" id="markPaid">${hasPendingPayment ? "Retry payment confirmation" : remainingCents === null ? "Record payment" : `Record payment of ${money(remainingCents / 100)}`}</button>
     </div>
   `;
 

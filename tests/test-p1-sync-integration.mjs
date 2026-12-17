@@ -164,7 +164,7 @@ function fixture(rows, { role = 'kitchen', rpcMissing = false, operationCount = 
     optionSummary: () => '', money: n => `$${n.toFixed(2)}`, subtotalBeforeTax: n => n, taxIncludedIn: () => 0,
     createPublicOrderIdempotencyKey: randomUUID, kitchenOrderAlertKey: order => order.id,
     saveState() {}, render() {}, renderReports() {}, setCloudSyncStatus: (status, label) => syncStatuses.push([status, label]),
-    cloudSyncSummary() {}, clearIssuedQrSessionState() {}, renderStaffSession() {}, showOwnerAuth() {},
+    timeLabel: String, clearIssuedQrSessionState() {}, renderStaffSession() {}, showOwnerAuth() {},
     showKitchenNewOrderAlert: orders => orderAlerts.push(Array.from(orders, order => order.cloudId)),
     showOrderToast: message => c.messages.push(message), messages: [],
     console: { warn: (...args) => c.warnings.push(args.join(' ')) }, warnings: []
@@ -177,13 +177,13 @@ function fixture(rows, { role = 'kitchen', rpcMissing = false, operationCount = 
       persistPublicOrderTracking() {}, renderCustomerOrderStatus() {}, renderOrderConfirmation() {}
     });
   }
-  const names = ['openOrdersForTable', 'tableTotal', 'orderLineTotal', 'orderSubtotal', 'orderTax', 'orderTotal',
+  const names = ['cloudSyncSummary', 'openOrdersForTable', 'tableTotal', 'orderLineTotal', 'orderSubtotal', 'orderTax', 'orderTotal',
     'paymentAmountCents', 'canRecordAuthoritativePayment', 'kitchenActionsFor', 'createPaymentAttempt',
     'paymentContextIsCurrent', 'preservedCustomerOrders', 'beginPaymentFinancialSession',
     'readPaymentFinancialRecords', 'persistPaymentFinancialState', 'restoreOrderFinancialState',
     'applyAuthoritativePaymentOperations', 'applyAuthoritativePaymentSummaries', 'cloudOrderToLocal', 'syncCloudOrders', 'markOrdersPaid',
     'renderKitchen', 'renderFrontDesk', 'renderInvoice', 'startCloudOrderSync', 'stopCloudOrderSync'];
-  if (publicOrder) names.push('trackedCustomerOrders', 'reconcileCustomerOrder', 'syncCustomerOrderStatuses', 'startCustomerOrderStatusSync');
+  if (publicOrder) names.push('currentDiningOrders', 'trackedCustomerOrders', 'reconcileCustomerOrder', 'syncCustomerOrderStatuses', 'startCustomerOrderStatusSync');
   vm.runInContext(names.map(extract).join('\n'), c);
   const authListenerStart = app.indexOf('window.addEventListener?.("aveniq:auth-state-change"');
   const authListenerEnd = app.indexOf('\n});', authListenerStart) + 4;
@@ -270,7 +270,7 @@ for (const failure of ['rpc-missing', 'network']) test(`${failure} failure refre
   assert.ok(node('kitchenBoard').innerHTML.includes('Order #2</p>'));
   assert.ok(node('invoicePanel').innerHTML.includes('Order #2 ·'));
   assert.match(node('invoicePanel').innerHTML, /balance.*unavailable/i);
-  assert.ok(!node('invoicePanel').innerHTML.includes('Remaining after confirmed payments'));
+  assert.ok(!node('invoicePanel').innerHTML.includes('Amount due'));
   assert.equal(node('markPaid').disabled, true);
   assert.throws(() => c.paymentAmountCents(c.state.orders[0]), /unavailable/i);
   await c.markOrdersPaid(c.state.orders);
@@ -488,6 +488,32 @@ test('new operational orders can start their own bounded summary while older fin
   await first;
   assert.equal(c.state.orders.length, 2, 'old summary cannot discard new operational order');
   assert.equal(c.state.orders.find(order => order.cloudId === uuid(1)).authoritativePaymentSummary.paidCents, 0, 'stale paid result must be discarded');
+});
+
+test('cashier sees the combined balance, confirmed payments and exact open count after service', async () => {
+  const { c, node, changeSummary } = fixture([row(5, 'completed'), row(6, 'completed')], { role: 'cashier' });
+  let settled = false;
+  changeSummary(values => values.map(value => {
+    const total = value.order_id === uuid(5) ? 1500 : 700;
+    const paid = settled ? total : total === 1500 ? 500 : 0;
+    return { ...value, total_cents: total, paid_cents: paid, remaining_cents: total - paid,
+      payment_status: settled ? 'paid' : paid ? 'partial' : 'unpaid', operation_count: paid ? 1 : 0 };
+  }));
+  assert.equal(await c.syncCloudOrders(), true);
+  assert.match(node('frontTableList').innerHTML, /2 open orders - \$17\.00 due/);
+  const invoice = node('invoicePanel').innerHTML;
+  assert.ok(invoice.includes('Already paid</span><strong>$5.00'));
+  assert.ok(invoice.includes('Amount due</span><strong>$17.00'));
+  assert.ok(invoice.includes('Record payment of $17.00'));
+  assert.match(c.cloudSyncSummary(), /2 open/);
+  settled = true;
+  assert.equal(await c.syncCloudOrders(), true);
+  assert.match(c.cloudSyncSummary(), /0 open/);
+  assert.match(node('frontTableList').innerHTML, /0 open orders/);
+  c.staffUser.role = 'kitchen';
+  assert.match(c.cloudSyncSummary(), /0 active/);
+  c.state.orders[0].status = 'Preparing';
+  assert.match(c.cloudSyncSummary(), /1 active/);
 });
 
 test('unpaid authoritative summary total is displayed consistently in invoice and Front Desk table', async () => {

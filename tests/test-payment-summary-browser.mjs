@@ -157,7 +157,7 @@ try {
     await control('setSummaryMode', { mode: 'error' });
     assert.equal(await evaluate('syncCloudOrders({notify:false})'), false);
     actual = await snapshot(); assert.equal(actual.disabled, true); assert.match(actual.text, /balance unavailable/i);
-    assert.ok(!actual.text.includes('Remaining after confirmed payments'));
+    assert.ok(!actual.text.includes('Amount due'));
     await screenshot('financial-error', width);
     // The real Kitchen action handler reaches the real operational RPC while
     // all summary requests fail. No direct mutation of application state.

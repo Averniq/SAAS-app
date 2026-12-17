@@ -1,3 +1,4 @@
+import { verifyMobileCart } from './customer-mobile-cart.mjs';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile, mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
@@ -230,7 +231,9 @@ try {
    assert.equal(await visible('customer'),true,'Public QR ordering retains customer UI');
    assert.ok(calls.some(c=>new URL(c.url).pathname.endsWith('/rpc/get_public_qr_order_context')),'Public QR resolves its real catalogue adapter');
    assert.ok(!calls.some(c=>new URL(c.url).pathname.endsWith('/restaurant_staff')),'Public QR does not load staff memberships');
+   await verifyMobileCart({send,evaluate},width,true);
    await verifyCustomerDialogKeyboard({ send, evaluate, waitFor }, width);
+   await verifyMobileCart({send,evaluate},width,false);
    assert.ok(!calls.some(c=>new URL(c.url).pathname.endsWith('/rpc/submit_public_qr_order')),'Review and cancellation do not submit an order');
    await evaluate('document.getElementById("submitOrder").click(); document.getElementById("confirmReviewOrder").click()');
    for(let n=0;n<100&&!acknowledgeOrder;n++)await delay(30);

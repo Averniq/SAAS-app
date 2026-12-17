@@ -217,7 +217,7 @@ test('canonical partial receipt hydrates and next attempt uses remaining cents w
   assert.equal(c.state.orders[0].confirmedPayment.remainingCents, 500);
   assert.equal(c.state.orders[0].status, 'New');
   c.renderInvoice();
-  assert.match(c.document.getElementById('invoicePanel').html, /Remaining after confirmed payments/);
+  assert.match(c.document.getElementById('invoicePanel').html, /Amount due<\/span><strong>5<\/strong>/);
   await c.markOrdersPaid(c.state.orders);
   assert.equal(sent[0].amountCents, 500); assert.ok(sent[0].idempotencyKey);
   assert.equal(c.state.orders[0].status, 'New');
