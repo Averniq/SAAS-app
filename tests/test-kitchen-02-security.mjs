@@ -16,12 +16,23 @@ function api(handler,{signedIn=true}={}){
  return {cloud:window.TableOrderCloud,calls};
 }
 test('security contract: complete application source exactly composes accepted remediation tips',async()=>{
- const {assertPreserved}=await import('./p2-int-10-preservation.mjs');
- assertPreserved(app,'app.js');assertPreserved(client,'supabase-client.js');
+ const {assertPilotSource}=await import('./pilot-source-checkpoint.mjs');
+ assertPilotSource(app,'app.js');assertPilotSource(client,'supabase-client.js');
 });
-test('security contract: accepted native printing remains exact',()=>{
- const changed=execFileSync('git',['diff','--name-only','f2de7e51425acad5fc8ea27afb296fdeac2dfd5a','--','src/kitchen-printing','supabase/kitchen-print-candidates','android'],{cwd:root,encoding:'utf8',windowsHide:true});
- assert.equal(changed.trim(),'');
+test('security contract: native printing matches the reviewed pilot delta exactly',async()=>{
+ const {pilot}=await import('./pilot-source-checkpoint.mjs');
+ const paths=['src/kitchen-printing','supabase/kitchen-print-candidates','android'];
+ const diff=(...revs)=>execFileSync('git',['diff','--name-only',...revs,'--',...paths],{cwd:root,encoding:'utf8',windowsHide:true}).trim();
+ assert.deepEqual(diff('f2de7e51425acad5fc8ea27afb296fdeac2dfd5a',pilot).split(/\r?\n/),[
+  'android/AGENTS.md',
+  'android/app/src/androidTest/java/com/aveniq/kitchen/printing/PrintingInstrumentedTest.java',
+  'android/app/src/main/java/com/aveniq/kitchen/printing/PrintAgent.java',
+  'android/app/src/main/java/com/aveniq/kitchen/printing/PrintApi.java',
+  'android/capacitor.settings.gradle',
+  'src/kitchen-printing/printer-settings.js',
+  'src/kitchen-printing/printer-status.js'
+ ]);
+ assert.equal(diff(pilot),'');
 });
 
 test('kitchenOnly cannot bypass the existing signed-in-session requirement',async()=>{

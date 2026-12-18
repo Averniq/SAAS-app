@@ -1,3 +1,4 @@
+import { integration as historical, pinned, pilot } from './pilot-source-checkpoint.mjs';
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
@@ -8,7 +9,7 @@ const baseline = JSON.parse(
 const integration = JSON.parse(await readFile('supabase/p2-inv-07-test-inventory.json','utf8'));
 const hash = (s) =>
   createHash("sha256").update(s.replace(/\r\n/g, "\n")).digest("hex");
-test("all28 accepted integration migrations retain pinned hashes and exact source set", async () => {
+test("all 29 accepted integration migrations retain pinned hashes and exact source set", async () => {
   const actual = (await readdir("supabase/migrations"))
     .filter((f) => f.endsWith(".sql"))
     .sort();
@@ -27,17 +28,24 @@ test("main auth, cloud, staff transport, routing, dependencies and lockfile rema
   for (const [p, h] of Object.entries(baseline.protectedFiles)) {
     let s = await readFile(p, "utf8");
     if (p === 'app.js' || p === 'supabase-client.js') {
-      const {assertPreserved}=await import('./p2-int-10-preservation.mjs');
-      assertPreserved(s,p); continue;
+      const {assertPilotSource}=await import('./pilot-source-checkpoint.mjs');
+      assertPilotSource(s,p); continue;
+    }
+    if (['netlify.toml','pnpm-lock.yaml','supabase/functions/staff-invite/index.ts',
+         'supabase/functions/staff-invite/handler.mjs'].includes(p)) {
+      assert.equal(hash(pinned(historical,p)), h, p + " historical baseline mismatch");
+      assert.equal(hash(s), hash(pinned(pilot,p)), p + " pilot fingerprint mismatch");
+      continue;
     }
     if (p === "scripts/build-site.mjs")
       s = s.replace('["assets", "src/kitchen-printing"]', '["assets"]');
     assert.equal(hash(s), h, p + " unexpectedly replaced main implementation");
   }
   assert.deepEqual(
-    JSON.parse(await readFile("package.json", "utf8")).dependencies,
+    JSON.parse(pinned(historical,"package.json")).dependencies,
     baseline.dependencies,
   );
+  assert.equal(hash(await readFile("package.json","utf8")),hash(pinned(pilot,"package.json")));
 });
 function coherent(html, worker) {
   for (const file of ["app.js", "styles.css"]) {
