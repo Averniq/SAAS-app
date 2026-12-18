@@ -1,22 +1,11 @@
-import fs from "node:fs";
 import process from "node:process";
+import { fetchLocalSupabase, resolveLocalSupabaseTarget } from "./local-supabase-target.mjs";
 
 const ZERO_UUID = "00000000-0000-0000-0000-000000000000";
-const configSource = fs.readFileSync(new URL("../supabase-config.js", import.meta.url), "utf8");
-
-function configValue(name) {
-  return configSource.match(new RegExp(`${name}\\s*:\\s*["']([^"']+)["']`))?.[1] || "";
-}
-
-const supabaseUrl = (process.env.AVENIQ_SUPABASE_URL || configValue("url")).replace(/\/$/, "");
-const publishableKey = process.env.AVENIQ_SUPABASE_PUBLISHABLE_KEY || configValue("publishableKey");
+const { supabaseUrl, apiKey: publishableKey } = resolveLocalSupabaseTarget();
 const requireRoleTests = process.env.AVENIQ_REQUIRE_ROLE_TESTS === "1";
 const otherRestaurantId = process.env.AVENIQ_OTHER_RESTAURANT_ID || "";
 const results = [];
-
-if (!supabaseUrl || !publishableKey || /SUPABASE_/.test(`${supabaseUrl}${publishableKey}`)) {
-  throw new Error("Aveniq Supabase URL and publishable key are required.");
-}
 
 function record(status, name, detail = "") {
   results.push({ status, name, detail });
@@ -34,7 +23,7 @@ function skip(name, detail) {
 }
 
 async function apiRequest(path, { method = "GET", token = publishableKey, body, auth = false } = {}) {
-  const response = await fetch(`${supabaseUrl}/${auth ? "auth/v1" : "rest/v1"}/${path}`, {
+  const response = await fetchLocalSupabase(`${supabaseUrl}/${auth ? "auth/v1" : "rest/v1"}/${path}`, {
     method,
     headers: {
       apikey: publishableKey,
@@ -67,17 +56,17 @@ async function runPublicBoundaryTests() {
     `expected 401/403 permission denial, received ${restaurants.status}`
   );
 
-  const publicRestaurant = await apiRequest("rpc/get_public_restaurant", {
+  const retiredPublicRestaurant = await apiRequest("rpc/get_public_restaurant", {
     method: "POST",
     body: { p_slug: "codex-authorization-probe-does-not-exist", p_table_ref: "" }
   });
   expect(
-    "anon can execute get_public_restaurant",
-    publicRestaurant.status === 400 && publicRestaurant.data?.code !== "42501",
-    `expected application validation response, received ${publicRestaurant.status}`
+    "anon cannot execute retired get_public_restaurant",
+    isDenied(retiredPublicRestaurant),
+    `expected a canonical permission or missing-function denial, received ${retiredPublicRestaurant.status}`
   );
 
-  const submitOrder = await apiRequest("rpc/submit_order", {
+  const retiredSubmitOrder = await apiRequest("rpc/submit_order", {
     method: "POST",
     body: {
       p_restaurant_id: ZERO_UUID,
@@ -89,20 +78,35 @@ async function runPublicBoundaryTests() {
     }
   });
   expect(
-    "anon can execute submit_order",
-    submitOrder.status === 400 && submitOrder.data?.code !== "42501",
-    `expected application validation response, received ${submitOrder.status}`
+    "anon cannot execute retired submit_order",
+    isDenied(retiredSubmitOrder),
+    `expected a canonical permission or missing-function denial, received ${retiredSubmitOrder.status}`
   );
 
-  const customerStatus = await apiRequest("rpc/get_customer_order_status", {
+  const retiredCustomerStatus = await apiRequest("rpc/get_customer_order_status", {
     method: "POST",
     body: { p_order_id: ZERO_UUID, p_local_id: "none", p_table_token: "none" }
   });
   expect(
-    "anon can execute get_customer_order_status",
-    customerStatus.status === 200,
-    `expected 200, received ${customerStatus.status}`
+    "anon cannot execute retired get_customer_order_status",
+    isDenied(retiredCustomerStatus),
+    `expected a canonical permission or missing-function denial, received ${retiredCustomerStatus.status}`
   );
+
+  const publicContext = await apiRequest("rpc/get_public_qr_order_context", {
+    method: "POST", body: { p_token: "codex-invalid-authorization-probe" }
+  });
+  expect("anon can execute canonical token context RPC", publicContext.status === 400 && /PUBLIC_TOKEN_NOT_FOUND/.test(messageOf(publicContext)), `received ${publicContext.status} ${messageOf(publicContext)}`);
+
+  const publicSubmit = await apiRequest("rpc/submit_public_qr_order", {
+    method: "POST", body: { p_token: "codex-invalid-authorization-probe", p_items: [], p_customer_name: "", p_note: "", p_idempotency_key: ZERO_UUID }
+  });
+  expect("anon can execute canonical token submission RPC", publicSubmit.status === 400 && /INVALID_ORDER_REQUEST/.test(messageOf(publicSubmit)), `received ${publicSubmit.status} ${messageOf(publicSubmit)}`);
+
+  const publicStatus = await apiRequest("rpc/get_public_qr_order_status", {
+    method: "POST", body: { p_token: "codex-invalid-authorization-probe", p_order_id: ZERO_UUID }
+  });
+  expect("anon can execute canonical token status RPC", publicStatus.status === 400 && /PUBLIC_TOKEN_NOT_FOUND/.test(messageOf(publicStatus)), `received ${publicStatus.status} ${messageOf(publicStatus)}`);
 
   const privilegedUpdate = await apiRequest("rpc/update_restaurant_order_status", {
     method: "POST",
@@ -125,6 +129,11 @@ async function runPublicBoundaryTests() {
   );
 }
 
+function isDenied(response) {
+  return [401, 403, 404].includes(response?.status)
+    || (response?.status === 400 && ["42501", "PGRST202"].includes(response.data?.code));
+}
+
 const roleAccounts = [
   { label: "manager", expectedRole: "manager", prefix: "MANAGER" },
   { label: "all-round staff", expectedRole: "staff", prefix: "ALLROUND" },
@@ -137,7 +146,8 @@ function credentialsFor(account) {
   return {
     email: process.env[`AVENIQ_${account.prefix}_EMAIL`] || "",
     password: process.env[`AVENIQ_${account.prefix}_PASSWORD`] || "",
-    restaurantId: process.env[`AVENIQ_${account.prefix}_RESTAURANT_ID`] || ""
+    restaurantId: process.env[`AVENIQ_${account.prefix}_RESTAURANT_ID`] || "",
+    orderId: process.env[`AVENIQ_${account.prefix}_ORDER_ID`] || ""
   };
 }
 
@@ -149,11 +159,11 @@ async function signIn(email, password) {
   });
 }
 
-async function probeOrderAction(token, restaurantId, action) {
+async function probeOrderAction(token, restaurantId, action, orderId = ZERO_UUID) {
   return apiRequest("rpc/update_restaurant_order_status", {
     method: "POST",
     token,
-    body: { p_restaurant_id: restaurantId, p_order_id: ZERO_UUID, p_action: action }
+    body: { p_restaurant_id: restaurantId, p_order_id: orderId, p_action: action }
   });
 }
 
@@ -273,19 +283,20 @@ async function runRoleAccount(account) {
     `received ${dashboardReport.status} ${messageOf(dashboardReport)}`
   );
 
-  const preparing = await probeOrderAction(token, restaurantId, "Preparing");
-  const paid = await probeOrderAction(token, restaurantId, "Paid");
   const canUseKitchen = ["owner", "manager", "staff", "kitchen"].includes(account.expectedRole);
-  const canUseFrontDesk = ["owner", "manager", "staff", "cashier"].includes(account.expectedRole);
-
-  expect(
-    `${account.label}: kitchen action boundary`,
-    preparing.status === 400 && new RegExp(canUseKitchen ? "ORDER_NOT_FOUND" : "KITCHEN_ROLE_REQUIRED").test(messageOf(preparing)),
-    `received ${preparing.status} ${messageOf(preparing)}`
-  );
+  const canUseFrontDesk = ["owner", "manager", "cashier"].includes(account.expectedRole);
+  if(!credentials.orderId){skip(`${account.label}: kitchen action boundary`, `set AVENIQ_${account.prefix}_ORDER_ID to a completed disposable order`)}
+  else {
+    const fixture=await apiRequest(`orders?select=id,status&id=eq.${encodeURIComponent(credentials.orderId)}&restaurant_id=eq.${encodeURIComponent(restaurantId)}`,{token});
+    if(expect(`${account.label}: completed probe order`,fixture.status===200&&fixture.data?.length===1&&fixture.data[0].status==='completed','requires an existing completed order; no mutation attempted')){
+      const preparing=await probeOrderAction(token,restaurantId,'Preparing',credentials.orderId);
+      expect(`${account.label}: kitchen action boundary`,preparing.status===400&&messageOf(preparing)===(canUseKitchen?'INVALID_KITCHEN_TRANSITION':'KITCHEN_ROLE_REQUIRED'),`received ${preparing.status} ${messageOf(preparing)}`);
+    }
+  }
+  const paid=await apiRequest('rpc/record_authoritative_payment',{method:'POST',token,body:{p_restaurant_id:restaurantId,p_order_id:ZERO_UUID,p_amount_cents:0,p_method:'Cash',p_idempotency_key:ZERO_UUID}});
   expect(
     `${account.label}: front-desk action boundary`,
-    paid.status === 400 && new RegExp(canUseFrontDesk ? "ORDER_NOT_FOUND" : "CASHIER_ROLE_REQUIRED").test(messageOf(paid)),
+    paid.status === 400 && messageOf(paid)===(canUseFrontDesk ? "INVALID_PAYMENT_AMOUNT" : "CASHIER_ROLE_REQUIRED"),
     `received ${paid.status} ${messageOf(paid)}`
   );
 
@@ -293,7 +304,7 @@ async function runRoleAccount(account) {
 }
 
 async function main() {
-  console.log("Aveniq authorization verification (read-only / zero-ID probes)");
+  console.log("Aveniq authorization verification (non-mutating canonical probes)");
   await runPublicBoundaryTests();
   for (const account of roleAccounts) await runRoleAccount(account);
 

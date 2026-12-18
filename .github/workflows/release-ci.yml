@@ -33,16 +33,34 @@ jobs:
           package-manager-cache: false
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
+      - name: Test patched native dependency resolution
+        run: node --test tests/test-capacitor-native-security.mjs
       - name: Build without a backend
         run: pnpm run build
       - name: Validate public config with synthetic fixtures
         run: node tests/test-build-public-supabase-config.mjs
+      - name: Test Supabase 15 restore dependency guard
+        run: node --test tests/test-supabase-graphql-restore.mjs
+      - name: Test startup authority and role landing
+        run: node --test tests/test-startup-routing.mjs tests/test-dashboard-initialization-navigation.mjs
       - name: Test tenant routing
         run: pnpm run test:tenant-routing
       - name: Test Staff Management
         run: pnpm run test:staff-management
       - name: Test Kitchen lifecycle contract
         run: node tests/test-kitchen-lifecycle-contract.mjs
+      - name: Test pilot packaging, recovery and release preflight
+        run: node --test tests/test-kitchen-release-assets.mjs tests/test-operational-config.mjs tests/test-recovery-artifacts.mjs tests/test-release-preflight.mjs tests/test-p1-sync-integration.mjs
+      - name: Test Kitchen printing
+        run: pnpm run test:kitchen-print
+      - name: Test customer order acknowledgement and recovery
+        run: node --test tests/test-p0-customer-order-adapter.mjs tests/test-p1-qr-recovery.mjs
+      - name: Test session lifecycle and security races
+        run: node --test tests/test-security-session-lifecycle.mjs tests/test-security-independent-races.mjs tests/test-p2-sec-05-customer-recovery.mjs
+      - name: Test invitation bootstrap and recovery readiness
+        run: node --test tests/test-invitation-bootstrap-client.mjs tests/test-invitation-gate-readiness.mjs
+      - name: Test password recovery
+        run: pnpm run test:password-recovery
       - name: Test authorization contracts
         run: |
           node tests/test-platform-admin-dashboard-authorization.mjs

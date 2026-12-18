@@ -10,9 +10,10 @@ import { fileURLToPath } from 'node:url';
 // Isolated real Chrome. Auth and REST terminate in a localhost mock; external
 // requests and DNS are blocked, so these tests cannot contact Production.
 const root = fileURLToPath(new URL('../', import.meta.url));
+const screenshotRoot=process.env.AVENIQ_STAFF_BROWSER_ARTIFACT_DIR || join(root,'artifacts/staff-management');
 const user={id:'synthetic-owner',email:'owner@example.com'};
 const restaurant={id:'rest-one',slug:'fixture',name:'Synthetic Restaurant',status:'active',is_open:true,theme_config:{},tax_rate:10};
-let role='owner', failUpdate=false, updateDelay=120, updateCount=0, inviteCount=0, passwordCount=0, failAccept=false, teamDelay=0, failInviteResponse=false;
+let role='owner', failUpdate=false, updateDelay=120, updateCount=0, inviteCount=0, passwordCount=0, failAccept=false, acceptFailureStatus=400, teamDelay=0, failInviteResponse=false;
 const seedMembers=()=>[
  {restaurant_id:restaurant.id,id:'member-owner',user_id:user.id,email:user.email,display_name:'Restaurant Owner',role:'owner',is_current:true,is_active:true,version:1},
  {restaurant_id:restaurant.id,id:'member-staff',user_id:'synthetic-staff',email:'staff@example.com',display_name:'Alex Staff',role:'staff',is_current:false,is_active:true,version:1},
@@ -20,13 +21,14 @@ const seedMembers=()=>[
 ];
 let members=seedMembers(), invites=[];
 const calls=[], inviteRequestIds=new Map();
-function session(){return {access_token:'synthetic-normal-token',expires_at:Math.floor(Date.now()/1000)+3600,user};}
+function session(){return {access_token:'synthetic-normal-token',refresh_token:'synthetic-refresh-token',expires_at:Math.floor(Date.now()/1000)+3600,user};}
 const server=createServer(async(req,res)=>{try{
  if(req.url==='/__mock-auth'){
   const chunks=[];for await(const c of req)chunks.push(c);const call=JSON.parse(Buffer.concat(chunks).toString());calls.push(call);
   const url=new URL(call.url), body=call.options.body?JSON.parse(call.options.body):{};let data=[];
-  if(url.pathname.endsWith('/auth/v1/user')){if(call.options.method==='PUT')passwordCount++;data={...user,email_confirmed_at:new Date().toISOString()};}
-  else if(url.pathname.endsWith('/accept_restaurant_invite')){if(failAccept){res.writeHead(400,{'Content-Type':'application/json'});res.end(JSON.stringify({message:'This invitation is invalid or has expired.'}));return;}assert.equal(body.p_token,'synthetic-invite');data={restaurant_slug:restaurant.slug,restaurant_id:restaurant.id,role:'staff'};}
+  if(url.pathname.endsWith('/auth/v1/token'))data=session();
+  else if(url.pathname.endsWith('/auth/v1/user')){if(call.options.method==='PUT')passwordCount++;data={...user,email_confirmed_at:new Date().toISOString()};}
+  else if(url.pathname.endsWith('/accept_restaurant_invite')){if(failAccept){res.writeHead(acceptFailureStatus,{'Content-Type':'application/json'});res.end(JSON.stringify({message:'This invitation is invalid or has expired.'}));return;}assert.equal(body.p_token,'synthetic-invite');data={restaurant_slug:restaurant.slug,restaurant_id:restaurant.id,role:'staff'};}
   else if(url.pathname.endsWith('/platform_admins'))data=[];
   else if(url.pathname.endsWith('/restaurant_staff'))data=[{restaurant_id:restaurant.id,id:'member-owner',restaurant_id:restaurant.id,role,is_active:true,restaurants:restaurant}];
   else if(url.pathname.endsWith('/restaurants'))data=[restaurant];
@@ -48,6 +50,7 @@ const server=createServer(async(req,res)=>{try{
   res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(data));return;
  }
  let path=new URL(req.url,'http://localhost').pathname;
+ if(path==='/__fixture-reset.html'){res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});res.end('<!doctype html><title>Isolated Staff fixture reset</title>');return;}
  if(!/\.(js|css|png|svg|webmanifest|webp)$/.test(path))path='/index.html';
  const data=path==='/supabase-config.js'?'window.TABLEORDER_SUPABASE={url:"https://mock.invalid",publishableKey:"sb_publishable_mock"};':await readFile(join(root,path.startsWith('/vendor/')?'dist'+path:path));
  res.writeHead(200,{'Content-Type':path.endsWith('.js')?'application/javascript':path.endsWith('.css')?'text/css':path.endsWith('.html')?'text/html':'application/octet-stream'});res.end(data);
@@ -56,7 +59,7 @@ const server=createServer(async(req,res)=>{try{
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let chrome, ws, profile, acceptDialog=true;
 const dialogs=[];
-let commandId = 0;
+let commandId = 0, documentLoads=0, navigationSequence=0;
 const pending = new Map(), exceptions = [];
 function send(method, params = {}) {
   return new Promise((resolve, reject) => {
@@ -72,7 +75,7 @@ async function evaluate(expression) {
   return result.result.value;
 }
 async function waitFor(expression, label) {
-  for (let attempt = 0; attempt < 100; attempt++) {
+  for (let attempt = 0; attempt < 400; attempt++) {
     if (await evaluate(expression)) return;
     await delay(30);
   }
@@ -96,6 +99,7 @@ try {
   await new Promise(resolve => ws.addEventListener('open', resolve, { once: true }));
   ws.addEventListener('message', ({ data }) => {
     const event = JSON.parse(data);
+    if(event.method==='Page.loadEventFired')documentLoads++;
     if (event.id && pending.has(event.id)) {
       const command = pending.get(event.id);
       pending.delete(event.id); clearTimeout(command.timer);
@@ -115,14 +119,19 @@ try {
   `});
   await send('Network.enable');
   await send('Network.setBlockedURLs',{urls:['https://*','http://mock.invalid/*']});
-  async function navigate(path){await send('Page.navigate',{url:origin+path});await waitFor('document.readyState === "complete" && Boolean(window.TableOrderCloud)','page load');}
+  async function navigate(path,app=true){const target=new URL(path,origin);target.searchParams.set('__qa_document',String(++navigationSequence));const before=documentLoads;await send('Page.navigate',{url:target.href});for(let attempt=0;attempt<400&&documentLoads===before;attempt++)await delay(30);assert.ok(documentLoads>before,'Navigation must load a new document');await waitFor('document.readyState === "complete"'+(app?' && Boolean(window.TableOrderCloud)':''),'page load');}
+  async function resetAuthStorage(){
+   await navigate('/__fixture-reset.html',false);await waitFor('location.pathname==="/__fixture-reset.html" && !window.TableOrderCloud','inert Staff fixture document');
+   await evaluate(`new Promise((resolve,reject)=>{const open=indexedDB.open('aveniq-auth',1);open.onupgradeneeded=()=>{if(!open.result.objectStoreNames.contains('sessions'))open.result.createObjectStore('sessions')};open.onsuccess=()=>{const db=open.result,tx=db.transaction('sessions','readwrite');tx.objectStore('sessions').clear();tx.oncomplete=()=>{db.close();localStorage.clear();resolve(true)};tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error)};open.onerror=()=>reject(open.error)})`);
+  }
+  async function establishSession(){await resetAuthStorage();await navigate('/login');await evaluate(`TableOrderCloud.signInWithPassword(${JSON.stringify(user.email)},'synthetic-password').then(()=>true)`);}
   await navigate('/login');
-  await mkdir(join(root,'artifacts/staff-management'),{recursive:true});
+  await mkdir(screenshotRoot,{recursive:true});
   async function openTeam(width,actorRole='owner'){
    role=actorRole;await send('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:width===375});
-   await evaluate('localStorage.clear();localStorage.setItem("aveniq-owner-session",'+JSON.stringify(JSON.stringify(session()))+')');
+   await establishSession();
    await navigate('/dashboard/fixture/dashboard');
-   await waitFor('Boolean(staffUser) && state.tables.length===1','staff startup');
+   await waitFor('Boolean(staffUser) && state.tables.length===1 && !document.body.classList.contains("startup-pending") && document.getElementById("accountGateway").classList.contains("hidden")','authorized staff startup');
    await evaluate('setView("setup")');
    if(['owner','manager'].includes(role))await waitFor('document.getElementById("restaurantTeamList").textContent.includes("owner@example.com")','team list');
   }
@@ -145,9 +154,9 @@ try {
    assert.equal(updateCount,before+1,'Cancel has no request');
    assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true,'No horizontal overflow');
    await evaluate('document.getElementById("restaurantTeamList").scrollIntoView({behavior:"instant",block:"center"})');
-   const screen=await send('Page.captureScreenshot',{format:'png'});await writeFile(join(root,'artifacts/staff-management/staff-management-'+width+'.png'),Buffer.from(screen.data,'base64'));
+   const screen=await send('Page.captureScreenshot',{format:'png'});await writeFile(join(screenshotRoot,'staff-management-'+width+'.png'),Buffer.from(screen.data,'base64'));
    await evaluate('document.querySelector("[data-edit-staff=member-staff]").click();document.getElementById("staffEditForm").scrollIntoView({behavior:"instant",block:"center"})');
-   const editor=await send('Page.captureScreenshot',{format:'png'});await writeFile(join(root,'artifacts/staff-management/staff-editor-'+width+'.png'),Buffer.from(editor.data,'base64'));
+   const editor=await send('Page.captureScreenshot',{format:'png'});await writeFile(join(screenshotRoot,'staff-editor-'+width+'.png'),Buffer.from(editor.data,'base64'));
    console.log('PASS Staff Management Owner edit/validation/cancel/layout at '+width+'px');
   }
   // Owner suspension/reactivation confirmations, cancellation, server errors and retry.
@@ -233,7 +242,8 @@ try {
   assert.equal(await evaluate('restaurantTeamData.staff.length'),0,'Old team response rejected after logout');
   // Signed-in invite acceptance does not create a second Auth account and can
   // keep its password; optional setup validates confirmation before Auth update.
-  role='staff';await evaluate('localStorage.setItem("aveniq-owner-session",'+JSON.stringify(JSON.stringify(session()))+')');
+  // This fixture models an established login after an earlier logout marker.
+  role='staff';await establishSession();
   await navigate('/join/synthetic-invite');
   await waitFor('!document.getElementById("invitePasswordSetupForm").classList.contains("hidden")','authenticated invite setup');
   let passwordBefore=passwordCount;
@@ -253,6 +263,29 @@ try {
   await waitFor('document.getElementById("inviteAuthError").textContent.includes("expired")','expired invitation feedback');
   assert.equal(await evaluate('document.getElementById("invitePasswordSetupForm").classList.contains("hidden")'),true,'Expired invitation cannot enter setup');
   console.log('PASS existing-account invitation setup, mismatch validation, password update and keep-password continuation');
+  // A temporary API failure preserves the established login; reloading the same
+  // invitation recovers through the server's idempotent acceptance contract.
+  acceptFailureStatus=503;await navigate('/join/synthetic-invite');
+  await waitFor('document.getElementById("inviteAuthError").textContent.includes("try again")','transient invitation feedback');
+  assert.equal(await evaluate('(async()=>Boolean((await TableOrderCloud.getSession())?.user?.id))()'),true,'Transient acceptance cannot discard authentication');
+  failAccept=false;await navigate('/join/synthetic-invite');
+  await waitFor('!document.getElementById("invitePasswordSetupForm").classList.contains("hidden")','retry after reload');
+  // Simulate a confirmed invitation email callback into a new browser login.
+  await resetAuthStorage();
+  await navigate('/login');
+  await navigate('/join/synthetic-invite#access_token=synthetic-callback&refresh_token=synthetic-refresh&type=invite');
+  await waitFor('!document.getElementById("invitePasswordSetupForm").classList.contains("hidden")','email callback invitation setup');
+  assert.equal(await evaluate('location.hash'),'','Callback credentials are removed from the URL');
+  for(let cycle=0;cycle<50;cycle++){
+   await navigate('/join/synthetic-invite');
+   await waitFor('!document.getElementById("invitePasswordSetupForm").classList.contains("hidden")','repeated invitation setup');
+   assert.equal(await evaluate('acceptedStaffInvite.userId'),user.id,'Verified actor persists across page restart');
+   await evaluate('document.getElementById("skipInvitePassword").click()');
+   await waitFor('location.pathname==="/dashboard/fixture/dashboard" && typeof staffUser!=="undefined" && Boolean(staffUser)','repeated first login');
+   assert.equal(await evaluate('staffUser.restaurantId'),restaurant.id,'Membership tenant is authoritative');
+   assert.equal(await evaluate('staffUser.role'),'staff','No invitation role escalation');
+  }
+  console.log('PASS invitation transient503/reload retry, email callback/hash cleanup and50 onboarding page-restart cycles (synthetic local API; real Chrome)');
   assert.equal(await evaluate('document.querySelectorAll("[data-copy-team-invite]").length'),0,'Browser cannot copy raw invitation tokens');
   assert.ok(!calls.some(c=>/create_staff_invitation|create_restaurant_invite|reserve_staff_invitation_for_delivery/.test(c.url)),'Browser never directly reserves raw-token invitations');
   assert.deepEqual(exceptions,[],'No uncaught browser exceptions');

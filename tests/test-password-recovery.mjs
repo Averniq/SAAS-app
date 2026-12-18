@@ -53,7 +53,7 @@ function harness({ storage = new Map(), method = 'recovery', fail = '', fragment
     localStorage:{getItem:key=>storage.get(key)||null, setItem:(key,value)=>storage.set(key,value), removeItem:key=>storage.delete(key)},
     history:{replaceState(){window.location.hash='';window.location.search='';}}
   };
-  vm.runInNewContext(source, {window, URLSearchParams, URL, Date, Map, TextEncoder, console, fetch: fetchOverride || fetch});
+  vm.runInNewContext(source, {window, URLSearchParams, URL, Date, Map, TextEncoder, console, setTimeout, clearTimeout, AbortController, AbortSignal, fetch: fetchOverride || fetch});
   return { cloud:window.TableOrderCloud, window, calls, storage, fetch, expireCode: code => codes.delete(code),
     code(authenticationMethod=method) { const code='one-time-'+(++sequence); codes.set(code,{challenge,method:authenticationMethod}); window.location.search='?code='+code;return code; }
   };
@@ -150,5 +150,5 @@ assert.equal(h.storage.size,0);
 for (const status of ['400','429','500']) {h=harness({fail:status});await h.cloud.requestPasswordRecovery('missing@example.com');}
 h=harness({path:'/login'});await h.cloud.signInWithPassword('OWNER@example.com','existing-password');assert.equal(JSON.parse(h.calls[0].options.body).email,'owner@example.com');assert.ok(h.storage.has(sessionKey));
 h=harness({path:'/signup'});await h.cloud.signUp(' NEW@example.com ','existing-password');assert.ok(h.calls[0].url.includes('/signup?redirect_to='));
-h=harness({path:'/join/invite',fragment:'#type=signup&access_token=existing&refresh_token=existing&expires_in=3600'});assert.ok(h.cloud.consumeAuthRedirect());assert.ok(h.storage.has(sessionKey));
+h=harness({path:'/join/invite',fragment:'#type=signup&access_token=existing&refresh_token=existing&expires_in=3600'});assert.ok(await h.cloud.consumeAuthRedirect());assert.ok(h.storage.has(sessionKey));
 console.log('Password recovery real-SDK PKCE and adversarial regressions: PASS');
