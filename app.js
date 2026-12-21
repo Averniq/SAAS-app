@@ -2290,7 +2290,8 @@ function dismissTrackedCustomerOrder(orderId) {
 
 function renderCustomerOrderStatus() {
   const panel = document.getElementById("customerOrderStatus");
-  const orders = trackedCustomerOrders().filter(order => !order.restoring);
+  const tracked = trackedCustomerOrders();
+  const orders = tracked.filter(order => !order.restoring);
   if (!orders.length) {
     panel.classList.add("hidden");
     panel.innerHTML = "";
@@ -2307,7 +2308,7 @@ function renderCustomerOrderStatus() {
       </div>
       <span class="customer-status-live">${customerStatusError ? "Reconnecting to kitchen..." : "Updates automatically every 5 seconds"}</span>
     </div>
-    ${customerSessionSummary(orders)}
+    ${customerSessionSummary(tracked)}
     <div class="customer-status-list">
       ${orders.filter(order => !order.customerHidden)
         .map((order) => {
@@ -2917,6 +2918,7 @@ function renderInvoice() {
   document.getElementById("paymentReference").value = paymentForm.reference;
   document.getElementById("paymentNote").value = paymentForm.note;
   document.getElementById("markPaid").disabled = financialUnavailable;
+  document.getElementById("printInvoice").disabled = remainingCents === null;
   document.getElementById("printInvoice").addEventListener("click", () => printInvoice(table.id));
   document.getElementById("markPaid").addEventListener("click", () => markOrdersPaid(orders, document.getElementById("paymentMethod").value));
 }
@@ -3636,13 +3638,23 @@ function printKitchen() {
 }
 
 function printInvoice(tableId) {
+  const table = allTables().find((entry) => entry.id === tableId);
+  const orders = table ? openOrdersForTable(table.id) : [];
+  // Both the invoice button and top-bar shortcut enter here. During a refresh
+  // even previously settled orders may still be awaiting their summaries.
+  if (!canRecordAuthoritativePayment() || !orders.length ||
+      orders.some(order => order.financialSyncUnavailable || order.paymentAttempt)) {
+    showOrderToast("Check the open table and wait for payment confirmation before printing.", "warning");
+    return;
+  }
   const profile = restaurant();
-  const table = allTables().find((entry) => entry.id === tableId) || allTables()[0];
-  const orders = openOrdersForTable(table.id);
   const lines = orders.flatMap((order) => order.items);
-  const subtotal = orders.reduce((sum, order) => sum + orderSubtotal(order), 0);
-  const tax = orders.reduce((sum, order) => sum + orderTax(order), 0);
-  const total = orders.reduce((sum, order) => sum + orderTotal(order), 0);
+  const financialOrders = orders.map(order => order.authoritativePaymentSummary
+    ? { ...order, total: order.authoritativePaymentSummary.totalCents / 100, items: [] } : order);
+  const subtotal = financialOrders.reduce((sum, order) => sum + orderSubtotal(order), 0);
+  const tax = financialOrders.reduce((sum, order) => sum + orderTax(order), 0);
+  const total = financialOrders.reduce((sum, order) => sum + orderTotal(order), 0);
+  const remainingCents = orders.reduce((sum, order) => sum + (order.authoritativePaymentSummary?.remainingCents ?? paymentAmountCents(order)), 0);
   setPrintContent(`
     <h2>${escapeHtml(table.name)}</h2>
     <p>${escapeHtml(profile.name)}</p>
@@ -3655,7 +3667,9 @@ function printInvoice(tableId) {
     <hr>
     <p>Subtotal ex. GST: ${money(subtotal)}</p>
     <p>GST included: ${money(tax)}</p>
-    <h3>Total: ${money(total)}</h3>
+    <p>Total: ${money(total)}</p>
+    <p>Already paid: ${money((Math.round(total * 100) - remainingCents) / 100)}</p>
+    <h3>Amount due: ${money(remainingCents / 100)}</h3>
   `);
   printPreparedContent();
 }
