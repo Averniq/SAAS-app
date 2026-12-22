@@ -28,7 +28,9 @@ function containsPublicKey(value) {
 }
 
 async function main() {
-  if (process.argv.length !== 4) throw new Error();
+  const preview = process.argv.length === 5 && process.argv[4] === '--preview';
+  if (process.argv.length !== 4 && !preview) throw new Error();
+  const environment = preview ? 'preview' : 'production';
   const [observed, policy, source] = await Promise.all([
     readFile(process.argv[2], 'utf8').then(JSON.parse),
     readFile(process.argv[3], 'utf8').then(JSON.parse),
@@ -36,7 +38,7 @@ async function main() {
   ]);
   if (containsPublicKey(observed)) throw new Error();
   const web = webConfig(source);
-  if (observed?.environment !== 'production' || policy?.environment !== 'production') throw new Error();
+  if (observed?.environment !== environment || policy?.environment !== environment) throw new Error();
   if (observed.native === undefined || policy.native === undefined) throw new Error();
   const checks = validateOperationalConfig({ ...observed, publicKey: web.publishableKey }, policy);
   if (checks.some(row => row.status !== 'PASS')) throw new Error();

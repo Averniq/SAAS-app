@@ -54,8 +54,8 @@ async function fixture(t) {
     saveObserved: value => writeFile(join(root, 'observed.json'), JSON.stringify(value)),
     savePolicy: value => writeFile(join(root, 'policy.json'), JSON.stringify(value)),
     saveWeb: value => writeFile(join(root, asset, 'public', 'supabase-config.js'), value),
-    run() {
-      return spawnSync(process.execPath, [join(root, 'scripts', 'prepare-kitchen-assets.mjs'), join(root, 'observed.json'), join(root, 'policy.json')], {
+    run(...options) {
+      return spawnSync(process.execPath, [join(root, 'scripts', 'prepare-kitchen-assets.mjs'), join(root, 'observed.json'), join(root, 'policy.json'), ...options], {
         cwd: root, encoding: 'utf8'
       });
     }
@@ -134,4 +134,16 @@ test('existing native asset is preserved', async t => {
   await writeFile(f.output, existing);
   failed(f.run(), url, key, existing);
   assert.equal(await readFile(f.output, 'utf8'), existing);
+});
+
+test('preview requires explicit opt-in and matching policy, and cannot accept production', async t => {
+  const f = await fixture(t);
+  failed(f.run('--preview'), key);
+  await f.saveObserved({ ...f.observed, environment: 'preview' });
+  failed(f.run('--preview'), key);
+  await f.savePolicy({ ...f.policy, environment: 'preview' });
+  failed(f.run(), key);
+  failed(f.run('--other'), key);
+  assert.equal(f.run('--preview').status, 0);
+  assert.deepEqual(JSON.parse(await readFile(f.output, 'utf8')), { url, publishableKey: key });
 });
