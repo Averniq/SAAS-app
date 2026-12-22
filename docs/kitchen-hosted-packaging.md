@@ -4,7 +4,7 @@ Capacitor sync copies the web distribution. It does not generate the native Prin
 
 1. Verify the approved web distribution, sync Android and confirm the target identity. Supply independent environment-specific observed and policy files as required by validate-operational-config.mjs. Pin the public key digest and native identity. Never copy a credential vault into assets.
 2. After the final sync and before Gradle, run one command below. The default requires Production. Preview requires explicit opt-in and a matching preview policy. An existing native file stops preparation. Use a clean directory instead of replacing it.
-3. Assemble debug for Staging or unsigned release for Production with the existing Android toolchain. Never patch a completed APK.
+3. From android run ./gradlew :app:assembleDebug -PkitchenPolicy=/absolute/path/to/preview-policy.json for Staging or ./gradlew :app:assembleRelease -PkitchenPolicy=/absolute/path/to/production-policy.json for unsigned Production. On Windows use gradlew.bat and the full Windows path. These tasks verify the finished archive. CI tests synthetic fixtures. For an exported artifact repeat the standalone check below. Never patch a completed APK.
 4. Require a successful finished-package check below for the corresponding target before accepting, signing or installing any artifact. A missing, duplicate, stale, noncanonical or mismatched hosted configuration fails the check. This standalone gate covers the two hosted configuration files only. Separately check the public asset manifest, application ID, version, signer and whole-file SHA-256. Record new checksums on every rebuild. Do not reuse old signature approvals.
 
 ## Staging

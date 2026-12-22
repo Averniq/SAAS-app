@@ -46,6 +46,27 @@ dependencies {
 
 apply from: 'capacitor.build.gradle'
 
+// Verify the final archive, including incremental builds. Local emulator builds
+// use a separate HTTP backend and do not use a hosted policy.
+tasks.configureEach { task ->
+    if (task.name in ['assembleDebug', 'assembleRelease']) {
+        task.doLast {
+            def release = task.name == 'assembleRelease'
+            def policy = providers.gradleProperty('kitchenPolicy').orNull
+            def config = file('src/main/assets/public/supabase-config.js')
+            if (!release && !policy && (!config.isFile() || !config.text.contains('.supabase.co'))) return
+            if (!policy) throw new GradleException('Hosted Kitchen APK requires -PkitchenPolicy=<absolute policy path>')
+            def apk = release ? 'release/app-release-unsigned.apk' : 'debug/app-debug.apk'
+            def python = System.getProperty('os.name').startsWith('Windows') ? 'python' : 'python3'
+            providers.exec {
+                commandLine python, '-B', rootProject.file('../scripts/verify-kitchen-apk.py'),
+                    layout.buildDirectory.file("outputs/apk/$apk").get().asFile,
+                    file(policy), (release ? 'production' : 'preview')
+            }.result.get().assertNormalExitValue()
+        }
+    }
+}
+
 try {
     def servicesJSON = file('google-services.json')
     if (servicesJSON.text) {

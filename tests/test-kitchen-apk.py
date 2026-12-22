@@ -23,7 +23,7 @@ class KitchenPackaging(unittest.TestCase):
             apk, pin = Path(tmp)/"fixture.apk", Path(tmp)/"policy.json"
             pin.write_text(json.dumps(policy), encoding="utf-8")
             for name, native in [
-                ("ok", web), ("missing", None), ("wrong origin", dict(web, url="https://other.supabase.co")),
+                ("ok", web), ("production", web), ("missing", None), ("wrong origin", dict(web, url="https://other.supabase.co")),
                 ("wrong key", dict(web, publishableKey="sb_publishable_other")),
                 ("extra field", dict(web, password="private-fixture")),
                 ("wrong environment", web), ("missing web", web)
@@ -35,10 +35,11 @@ class KitchenPackaging(unittest.TestCase):
                         if name != "missing web":
                             z.writestr("assets/public/supabase-config.js",
                                        prefix + json.dumps(public, separators=(",", ":")) + ";\n")
-                    env = "production" if name == "wrong environment" else "preview"
+                    env = "production" if name in ("production", "wrong environment") else "preview"
+                    pin.write_text(json.dumps(dict(policy, environment="production" if name == "production" else "preview")), encoding="utf-8")
                     result = subprocess.run([sys.executable, "-B", tool, apk, pin, env],
                                             capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0 if name == "ok" else 1)
+                    self.assertEqual(result.returncode, 0 if name in ("ok", "production") else 1)
                     for value in ("sb_publishable_", "private-fixture", "supabase.co"):
                         self.assertNotIn(value, result.stdout + result.stderr)
 

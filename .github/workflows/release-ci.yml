@@ -51,6 +51,8 @@ jobs:
         run: node tests/test-kitchen-lifecycle-contract.mjs
       - name: Test pilot packaging, recovery and release preflight
         run: node --test tests/test-kitchen-release-assets.mjs tests/test-operational-config.mjs tests/test-recovery-artifacts.mjs tests/test-release-preflight.mjs tests/test-p1-sync-integration.mjs
+      - name: Reject missing or mismatched Kitchen APK configuration
+        run: python3 -B tests/test-kitchen-apk.py
       - name: Test Kitchen printing
         run: pnpm run test:kitchen-print
       - name: Test customer order acknowledgement and recovery
