@@ -26,11 +26,12 @@ const updateStart = app.indexOf('async function updateOrderStatus(');
 const updateEnd = app.indexOf('\n}\n\nasync function markOrdersPaid(', updateStart) + 2;
 assert.ok(updateStart >= 0 && updateEnd > updateStart, 'status update function exists');
 const order = { id: 'local-order', cloudId: 'cloud-order', status: 'New' };
+const renderLocks = [];
 let resolveFirst;
 let calls = 0;
 const context = createContext({
   state: { orders: [order] }, kitchenStatusUpdateIds: new Set(),
-  saveState() {}, render() {}, renderKitchen() {}, setCloudSyncStatus() {}, cloudSyncSummary() { return ''; },
+  saveState() {}, render() { renderLocks.push(context.kitchenStatusUpdateIds.has(order.id)); }, renderKitchen() { renderLocks.push(context.kitchenStatusUpdateIds.has(order.id)); }, setCloudSyncStatus() {}, cloudSyncSummary() { return ''; },
   showOrderToast() {}, syncCloudOrders: async () => {},
   window: { TableOrderCloud: { updateOrderStatus: async () => { calls += 1; return new Promise((resolve) => { resolveFirst = resolve; }); } } }
 });
@@ -42,5 +43,14 @@ assert.equal(order.status, 'Preparing', 'a duplicate click must not mutate optim
 assert.equal(calls, 1, 'only the first transition may reach the RPC');
 resolveFirst();
 await first;
+assert.equal(renderLocks[0], true, 'The next action must render disabled during an optimistic update');
+assert.equal(renderLocks.at(-1), false, 'Actions unlock after the server responds');
 
+context.window.TableOrderCloud.updateOrderStatus = async () => { throw new Error('Synthetic failure'); };
+await context.updateOrderStatus(order.id, 'Ready');
+assert.equal(order.status, 'Preparing', 'Failed transition restores the last confirmed state');
+assert.equal(context.kitchenStatusUpdateIds.size, 0);
+context.window.TableOrderCloud.updateOrderStatus = async () => {};
+await context.updateOrderStatus(order.id, 'Ready');
+assert.equal(order.status, 'Ready', 'Retry succeeds once unlocked');
 console.log('Kitchen lifecycle UI policy: PASS');

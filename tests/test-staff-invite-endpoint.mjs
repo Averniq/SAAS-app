@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { createStaffInviteHandler } from '../supabase/functions/staff-invite/handler.mjs';
+import { createStaffInviteHandler, defaultProjectKey } from '../supabase/functions/staff-invite/handler.mjs';
 const ids={restaurant:'11111111-1111-4111-8111-111111111111',request:'22222222-2222-4222-8222-222222222222',invite:'33333333-3333-4333-8333-333333333333',token:'44444444-4444-4444-8444-444444444444'};
 const serverKey=['synthetic',btoa(JSON.stringify({role:'service_role'})),'private-test-only'].join('.');
 const body={restaurantId:ids.restaurant,requestId:ids.request,email:'new@example.test',role:'staff',displayName:' Test Person '};
 function harness(options={}) {
  const calls=[];
- const handler=createStaffInviteHandler({supabaseUrl:'http://127.0.0.1:54321',publicKey:'sb_publishable_synthetic',serverKey,appOrigin:'http://127.0.0.1:51463',fetch:async(url,init)=>{
+ const handler=createStaffInviteHandler({supabaseUrl:'http://127.0.0.1:54321',publicKey:'sb_publishable_synthetic',serverKey:options.serverKey ?? serverKey,appOrigin:'http://127.0.0.1:51463',fetch:async(url,init)=>{
   calls.push({url:String(url),...init});
   if(String(url).endsWith('/user')) return Response.json(options.authError?{}:{id:ids.restaurant}, {status:options.authError?401:200});
   if(String(url).includes('/rpc/')) return Response.json(options.rpcError||options.reservation||{id:ids.invite,token:ids.token,email:JSON.parse(init.body).p_email,role:body.role,delivery_required:options.required!==false},{status:options.rpcError?400:200});
@@ -16,6 +16,25 @@ function harness(options={}) {
  return {calls,request,handler};
 }
 let checks=0;
+for (const raw of [undefined,'','bad json','null','{}','{"default":4}','{"default":""}']) {
+ assert.equal(defaultProjectKey(raw),undefined);
+ checks++;
+}
+assert.equal(defaultProjectKey('{"other":"skip","default":"selected"}'),'selected');
+checks++;
+{
+ const key='sb_secret_'+'synthetic'.repeat(4);
+ const fixture=harness({serverKey:key});
+ const response=await fixture.request();
+ assert.equal(response.status,202);
+ const [auth,reservation,otp]=fixture.calls;
+ assert.equal(reservation.redirect,'error');
+ assert.equal(reservation.headers.apikey,key);
+ assert.equal(reservation.headers.Authorization,undefined);
+ assert.equal(auth.headers.Authorization,'Bearer synthetic-user-jwt');
+ assert.ok(!JSON.stringify([auth,otp,await response.json()]).includes(key));
+ checks++;
+}
 for(const email of ['new@example.test','existing@example.test']){
  const h=harness(); const res=await h.request({...body,email});assert.equal(res.status,202);assert.equal(h.calls.length,3); const rpc=JSON.parse(h.calls[1].body);assert.equal(rpc.p_display_name,'Test Person');assert.equal(h.calls[0].headers.Authorization,'Bearer synthetic-user-jwt');assert.equal(h.calls[0].headers.apikey,'sb_publishable_synthetic');assert.equal(h.calls[1].headers.Authorization,'Bearer '+serverKey);assert.equal(h.calls[1].headers.apikey,serverKey);assert.ok(h.calls[1].url.endsWith('/rpc/reserve_staff_invitation_for_delivery'));assert.equal(rpc.p_actor_user_id,ids.restaurant); const otp=h.calls[2];assert.equal(new URL(otp.url).searchParams.get('redirect_to'),`http://127.0.0.1:51463/join/${ids.token}`);assert.deepEqual(JSON.parse(otp.body),{email,create_user:true});assert.equal(otp.headers.Authorization,'Bearer sb_publishable_synthetic');assert.equal(otp.headers.apikey,'sb_publishable_synthetic');assert.ok(!JSON.stringify(otp).includes(serverKey));assert.ok(!JSON.stringify(await res.json()).includes(ids.token));checks++;
 }

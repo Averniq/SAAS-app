@@ -1,3 +1,4 @@
+import { installPaymentSummaryMock } from './payment-summary-fixture.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -38,6 +39,7 @@ function page({ storage = new Map(), operations = [], cloudRow = row() } = {}) {
   c.staffUser = profile; c.beginPaymentFinancialSession(profile);
   c.window.TableOrderCloud.loadOrders = async () => [clone(cloudRow)];
   c.window.TableOrderCloud.listAuthoritativePaymentOperations = async () => clone(currentOperations);
+  installPaymentSummaryMock(c, () => c.window.TableOrderCloud.loadOrders());
   let submittedIdempotencyKey = null;
   c.window.TableOrderCloud.recordAuthoritativePayment = async (_orderId, attempt) => {
     submittedIdempotencyKey = attempt.idempotencyKey;

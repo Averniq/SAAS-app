@@ -1,0 +1,135 @@
+{
+  "status": "local-integration-test-inventory",
+  "sources": {
+    "kitchen": "3042b12",
+    "p1StaffHarness": "cb74ea3",
+    "printing": "1e5fe0a"
+  },
+  "canonicalChain": [
+    {
+      "filename": "001_initial_schema.sql",
+      "sha256": "516c883ac75bd806cf6dbe22a50f811df0d9d49c28149459cbf344ab41d36fa8"
+    },
+    {
+      "filename": "002_platform_admin.sql",
+      "sha256": "3d46078eaafecf7144603671ed6a6e6a4bb479cc962e7c5192edf1a2a1146dea"
+    },
+    {
+      "filename": "003_restaurant_staff_invites.sql",
+      "sha256": "0ef8efc03a8ffcc68ab5a750aa4d7d8513081430617d2d1bc43866227c55240d"
+    },
+    {
+      "filename": "004_role_hardening.sql",
+      "sha256": "4e187f41c38d9bef1419c4fb8849e65b86b6e77782f12ed5cf261a052c7b27ad"
+    },
+    {
+      "filename": "005_all_round_staff.sql",
+      "sha256": "bc583b379800a0ba77f238fc40c60c2de8b712530989b94f94736c25db0e1a83"
+    },
+    {
+      "filename": "006_function_permission_hardening.sql",
+      "sha256": "00236c27084a9a48d3fe8ea483268c4e0b2f1e8ef63209ebd4f9b2d249638803"
+    },
+    {
+      "filename": "007_explicit_data_api_grants.sql",
+      "sha256": "aff6ad54b657888a2ca5582478209805ab86ff113b0b030cd280041845c13b4c"
+    },
+    {
+      "filename": "008_authoritative_option_pricing.sql",
+      "sha256": "695e60406d54bdca547a75497ba8ce81100269d10e5e0b16fdaafa9c3a974321"
+    },
+    {
+      "filename": "009_reporting_layer.sql",
+      "sha256": "e2b0637e600933aecdaefe009486a035b9134b04d8929bfeaee9ee14de795d27"
+    },
+    {
+      "filename": "010_advisor_index_rls_tuning.sql",
+      "sha256": "6d39a195dac68c579c923c0aa4f57517276e9ff3c261ef26be5580890bf1479c"
+    },
+    {
+      "filename": "011_consolidate_rls_policies.sql",
+      "sha256": "45415f2c9f9762965a5254e902a77daca22a37dd3599f02ba1d803d891587cb1"
+    },
+    {
+      "filename": "014_payment_records.sql",
+      "sha256": "69fbefaa75d0d5ae1c0a954872a72dfd2b90ebc3f3505224dcc74abed5efc918"
+    },
+    {
+      "filename": "016_seed_sake_street_test_tenant.sql",
+      "sha256": "13343b6d5a2f6f8cbaf05a100b9a9d8cedc96883f48d0b3980fa76c363565c80"
+    },
+    {
+      "filename": "017_seed_sake_street_categories.sql",
+      "sha256": "fbb7027cdb6c03fb1f5d085b2b1d20d53855ad8d16196445f7383bd9c306fd9b"
+    },
+    {
+      "filename": "018_record_restaurant_order_payment.sql",
+      "sha256": "f6d7611ccda68ef860152157ab2a7a3570014e92122d8a059047199e788ba2b0"
+    },
+    {
+      "filename": "021_set_sake_street_brand_assets.sql",
+      "sha256": "cad59dbfea6ef99d7159b05d38800dfda6ef405ecee7a60c2ce1e66073c581a9"
+    },
+    {
+      "filename": "022_seed_full_sake_street_menu.sql",
+      "sha256": "82e7a026869c985d16a2d076366f035970f0e26642af15a05fd26881cf4ba1e0"
+    },
+    {
+      "filename": "023_complete_sake_street_menu_categories.sql",
+      "sha256": "c87a783e5839263132fa7371eb26e7c35dfb99f9cb5f63029a3a0dd4f72bb194"
+    },
+    {
+      "filename": "024_finalize_sake_street_brand_assets.sql",
+      "sha256": "1825417469d3cc832beb62a1269467e0fd034ea8863694d6967eb555ef4806e7"
+    },
+    {
+      "filename": "20261001115919_canonical_public_qr.sql",
+      "sha256": "a32ddc0eaadd5940b4a5e4cfc10eee80e6b4af9247a831ce0d128579f3539b82"
+    },
+    {
+      "filename": "20261001115923_payment_membership_fail_closed.sql",
+      "sha256": "47cc88b30e92cb55f77b8b08a9da1226a2e3cf2a8babdb444119a8f822f14c59"
+    },
+    {
+      "filename": "20261003090000_initial_owner_bootstrap_claim.sql",
+      "sha256": "5ed6432320200f0a944f613052eabe1c7e3b53239a26bde9f4d5fbd2c013dd91"
+    },
+    {
+      "filename": "20261018044445_staff_management.sql",
+      "sha256": "2837353e3cf13548837fa1239ecd8fc5359de84d9c2970290774e2bb4682c9f0"
+    },
+    {
+      "filename": "20261018092519_staff_invitation_transport_boundary.sql",
+      "sha256": "ebb1a0124294b18155a9a2f8386fc5e12ce4e3f99738e0136db83c2275fee093"
+    },
+    {
+      "filename": "20261029124610_authoritative_order_payment_summaries.sql",
+      "sha256": "4da759e707b803d9dfedd6f031cba8628b007dae3077c5d48623dc3c94878493"
+    },
+    {
+      "filename": "20261030110856_platform_restaurant_lifecycle_authorization.sql",
+      "sha256": "f7398106a70c0f3a6396f07f16fb1a8a6c044b4e979c476d5102bd2d2553e360"
+    },
+    {
+      "filename": "20261030122932_order_cancellation_audit.sql",
+      "sha256": "24a81f9afdbfd783b78cce43ed1c400c8e57d6ef405c13cce28710eddd934ac5"
+    },
+    {
+      "filename": "20261102121342_invitation_acceptance_recovery.sql",
+      "sha256": "380d217c1dbb9e71a5b1ce9027299fe2e2140985dd8883d8b92bad0574976ecf"
+    },
+    {
+      "filename": "20261217140446_customer_qr_receipt.sql",
+      "sha256": "501a2f68ddd6c9e58de9c64a3d68b4934c6cf410e3b8ff90af0e49d7442a72c1"
+    }
+  ],
+  "printingCandidates": [
+    {
+      "filename": "20261020112017_kitchen_printing_mainline.sql",
+      "sha256": "1749825e78592cf091170424cf1e2c02be728397cb34df7efb41a2be79f29bbe"
+    }
+  ],
+  "securitySource": "0b9692f7e4e19ca5ad9c2b78840d36f6de5091ba",
+  "remediationSource": "7a142aae73c58a84b577d345228727131e337408",
+  "invitationBaseline": "cd858dfe3add827b29af7a45be7735f7e150347c"
+}

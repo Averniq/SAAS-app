@@ -7,12 +7,24 @@ function configuredUrl(value, originOnly = false) {
       !(url.protocol === 'https:' || (url.protocol === 'http:' && ['127.0.0.1', 'localhost', 'kong'].includes(url.hostname)))) throw Error('Invalid endpoint configuration');
   return originOnly ? url.origin : url.href.replace(/\/$/, '');
 }
+// New projects provide named key maps. Never include parse errors or key values in logs.
+export function defaultProjectKey(raw) {
+  if (!raw) return undefined;
+  try {
+    const value = JSON.parse(raw)?.default;
+    return typeof value === 'string' && value.length ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function isPublicKey(key) {
   if (typeof key !== 'string') return false;
   if (key.startsWith('sb_publishable_')) return true;
   try { return JSON.parse(atob(key.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).role === 'anon'; } catch { return false; }
 }
 function isServerKey(key) {
+  if (typeof key === 'string' && /^sb_secret_[A-Za-z0-9_-]{24,}$/.test(key)) return true;
   if (typeof key !== 'string') return false;
   try { return JSON.parse(atob(key.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).role === 'service_role'; } catch { return false; }
 }
@@ -37,7 +49,9 @@ export function createStaffInviteHandler({supabaseUrl, publicKey, serverKey, app
   const origin = configuredUrl(appOrigin, true);
   if (!isPublicKey(publicKey)) throw Error('Only a public Supabase key is permitted');
   if (!isServerKey(serverKey)) throw Error('A server-only service-role reservation credential is required');
-  const serverHeaders = {apikey: serverKey, Authorization: `Bearer ${serverKey}`, 'Content-Type': 'application/json'};
+  // Opaque server keys belong only in apikey. Legacy service-role JWTs also need Bearer.
+  const serverHeaders = {apikey: serverKey, 'Content-Type': 'application/json'};
+  if (!serverKey.startsWith('sb_secret_')) serverHeaders.Authorization = `Bearer ${serverKey}`;
   const publicHeaders = {apikey: publicKey, Authorization: `Bearer ${publicKey}`, 'Content-Type': 'application/json'};
   return async function staffInvite(request) {
     const requestOrigin = request.headers.get('Origin');
@@ -61,7 +75,7 @@ export function createStaffInviteHandler({supabaseUrl, publicKey, serverKey, app
       const auth = await requestFetch(`${base}/auth/v1/user`, {headers: callerHeaders, signal: AbortSignal.timeout(10000)});
       const user = auth.ok ? await auth.json() : null;
       if (!uuid.test(user?.id || '')) return reply(401, {error: 'SIGN_IN_REQUIRED'});
-      const reservation = await requestFetch(`${base}/rest/v1/rpc/reserve_staff_invitation_for_delivery`, {method: 'POST', headers: serverHeaders, signal: AbortSignal.timeout(10000), body: JSON.stringify({
+      const reservation = await requestFetch(`${base}/rest/v1/rpc/reserve_staff_invitation_for_delivery`, {method: 'POST', redirect: 'error', headers: serverHeaders, signal: AbortSignal.timeout(10000), body: JSON.stringify({
         p_actor_user_id: user.id, p_restaurant_id: input.restaurantId, p_email: input.email.trim().toLowerCase(), p_role: input.role,
         p_display_name: input.displayName.trim(), p_request_id: input.requestId
       })});

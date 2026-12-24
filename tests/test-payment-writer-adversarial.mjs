@@ -1,3 +1,4 @@
+import { installPaymentSummaryMock } from './payment-summary-fixture.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -58,6 +59,7 @@ function harness() {
   c.state.orders = [order()];
   c.window.TableOrderCloud.loadOrders = async () => clone(c.state.orders);
   c.window.TableOrderCloud.listAuthoritativePaymentOperations = async () => [];
+  installPaymentSummaryMock(c, () => c.window.TableOrderCloud.loadOrders());
   c.window.TableOrderCloud.recordAuthoritativePayment = async () => paid();
   return { c, fields };
 }
@@ -215,7 +217,7 @@ test('canonical partial receipt hydrates and next attempt uses remaining cents w
   assert.equal(c.state.orders[0].confirmedPayment.remainingCents, 500);
   assert.equal(c.state.orders[0].status, 'New');
   c.renderInvoice();
-  assert.match(c.document.getElementById('invoicePanel').html, /Remaining after confirmed payments/);
+  assert.match(c.document.getElementById('invoicePanel').html, /Amount due<\/span><strong>5<\/strong>/);
   await c.markOrdersPaid(c.state.orders);
   assert.equal(sent[0].amountCents, 500); assert.ok(sent[0].idempotencyKey);
   assert.equal(c.state.orders[0].status, 'New');
@@ -256,6 +258,10 @@ test('manual Paid status invocation is denied before mutation or RPC regardless 
 });
 test('repeated render failure after success settles without losing confirmed receipt', async () => {
   const { c } = harness(); let renders = 0;
+  c.window.TableOrderCloud.recordAuthoritativePayment = async () => {
+    c.window.TableOrderCloud.listAuthoritativePaymentOperations = async () => [ledgerOperation()];
+    return paid();
+  };
   c.render = () => { if (++renders > 1) throw new Error('persistent render failure'); };
   await c.markOrdersPaid(c.state.orders); await tick();
   assert.equal(c.state.orders[0].confirmedPayment.paymentStatus, 'paid');

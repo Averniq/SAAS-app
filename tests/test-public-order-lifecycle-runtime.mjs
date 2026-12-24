@@ -13,10 +13,10 @@ function source(name) {
   return app.slice(start, end);
 }
 const functions = ['isCanonicalPublicOrderRoute', 'publicOrderDraftStorageKey',
-  'publicOrderTrackingStorageKey', 'persistPublicOrderTracking', 'restorePublicOrderTracking',
+  'publicOrderTrackingStorageKey', 'currentDiningOrders', 'persistPublicOrderTracking', 'restorePublicOrderTracking',
   'createPublicOrderIdempotencyKey', 'isValidPublicOrderIdempotencyKey',
   'publicOrderDraftNote', 'persistPublicOrderDraft', 'restorePublicOrderDraft',
-  'clearPublicOrderDraft', 'submitOrder'];
+  'clearPublicOrderDraft', 'reconcileCustomerOrder', 'submitOrder'];
 function fixture(storage = new Map()) {
   const note = { value: 'Preserve this note' };
   const item = { id: 'ramen', cloudId: 'test-menu-id', name: 'Ramen', price: 19 };
@@ -40,6 +40,7 @@ function fixture(storage = new Map()) {
   const context = createContext(sandbox);
   runInContext(functions.map(source).join('\n'), context);
   sandbox.saveState = () => sandbox.persistPublicOrderDraft();
+  sandbox.restorePublicOrderDraft();
   sandbox.persistPublicOrderDraft();
   return { sandbox, storage, note };
 }
@@ -66,6 +67,7 @@ restored.storage.clear();
 for (const [key, value] of failed.storage) restored.storage.set(key, value);
 restored.sandbox.state.cart = [];
 restored.sandbox.publicOrderIdempotencyKey = '';
+restored.sandbox.publicOrderDraftRestored = false;
 restored.sandbox.restorePublicOrderDraft();
 assert.equal(restored.sandbox.publicOrderIdempotencyKey, originalKey);
 assert.equal(JSON.stringify(restored.sandbox.state.cart), originalCart);
@@ -92,6 +94,7 @@ const legacyStorageKey = legacy.sandbox.publicOrderDraftStorageKey();
 const legacyDraft = JSON.parse(legacy.storage.get(legacyStorageKey));
 legacyDraft.idempotencyKey = 'ord_synthetic_legacy';
 legacy.storage.set(legacyStorageKey, JSON.stringify(legacyDraft));
+legacy.sandbox.publicOrderDraftRestored = false;
 legacy.sandbox.restorePublicOrderDraft();
 assert.ok(legacy.sandbox.isValidPublicOrderIdempotencyKey(legacy.sandbox.publicOrderIdempotencyKey));
 assert.equal(JSON.stringify(legacy.sandbox.state.cart), originalCart);
@@ -110,6 +113,7 @@ assert.equal(cleared.storage.size, 0);
 
 const corrupt = fixture();
 corrupt.storage.set(corrupt.sandbox.publicOrderDraftStorageKey(), '{');
+corrupt.sandbox.publicOrderDraftRestored = false;
 assert.doesNotThrow(() => corrupt.sandbox.restorePublicOrderDraft());
 
 // Duplicate confirmation while table recovery is awaiting must also be fenced.
