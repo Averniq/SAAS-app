@@ -1,5 +1,5 @@
 const APP_SHELL_CACHE = "aveniq-shell-v20";
-const RUNTIME_CACHE = "aveniq-runtime-v20";
+const RUNTIME_CACHE = "aveniq-runtime-v21";
 const APP_SHELL = [
   "/",
   "/index.html",
@@ -63,8 +63,8 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // One-time recovery codes must not remain in the runtime navigation cache.
-  if (request.mode === "navigate" && url.pathname === "/reset-password") {
+  // Only public shell navigations can be persisted. Other URLs may carry capabilities.
+  if (request.mode === "navigate" && (url.search || !["/", "/index.html"].includes(url.pathname))) {
     event.respondWith(fetch(request).catch(() => caches.match("/index.html")));
     return;
   }
