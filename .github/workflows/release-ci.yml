@@ -63,6 +63,8 @@ jobs:
         run: node --test tests/test-invitation-bootstrap-client.mjs tests/test-invitation-gate-readiness.mjs
       - name: Test password recovery
         run: pnpm run test:password-recovery
+      - name: Test private navigation and cache retirement
+        run: node --test tests/test-private-navigation.mjs
       - name: Test authorization contracts
         run: |
           node tests/test-platform-admin-dashboard-authorization.mjs

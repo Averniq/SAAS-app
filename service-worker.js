@@ -1,5 +1,5 @@
 const APP_SHELL_CACHE = "aveniq-shell-v20";
-const RUNTIME_CACHE = "aveniq-runtime-v21";
+const RUNTIME_CACHE = "aveniq-runtime-v22";
 const APP_SHELL = [
   "/",
   "/index.html",
@@ -41,6 +41,17 @@ self.addEventListener("install", (event) => {
   self.skipWaiting();
 });
 
+async function retireCache(name) {
+  // Deleting a name alone leaves its records readable through existing Cache handles.
+  if (name.startsWith("aveniq-runtime-")) {
+    const cache = await caches.open(name);
+    for (const request of await cache.keys()) {
+      await cache.delete(request, { ignoreVary: true });
+    }
+  }
+  return caches.delete(name);
+}
+
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
@@ -49,7 +60,7 @@ self.addEventListener("activate", (event) => {
         Promise.all(
           keys
             .filter((key) => /^aveniq-(shell|runtime)-/.test(key) && key !== APP_SHELL_CACHE && key !== RUNTIME_CACHE)
-            .map((key) => caches.delete(key))
+            .map(retireCache)
         )
       )
       .then(() => self.clients.claim())
@@ -61,20 +72,23 @@ self.addEventListener("fetch", (event) => {
   if (request.method !== "GET") return;
 
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return;
+  if (url.origin !== self.location.origin || request.headers?.has("authorization")) return;
 
   // Only public shell navigations can be persisted. Other URLs may carry capabilities.
   if (request.mode === "navigate" && (url.search || !["/", "/index.html"].includes(url.pathname))) {
-    event.respondWith(fetch(request).catch(() => caches.match("/index.html")));
+    event.respondWith(fetch(request, { cache: "no-store" }).catch(() => caches.match("/index.html")));
     return;
   }
+
+  // An asset-like suffix or a query on a shell path can also carry a token.
+  if (url.search && !APP_SHELL.includes(url.pathname + url.search)) return;
 
   if (request.mode === "navigate" || isMutableShellAsset(url)) {
     event.respondWith(networkFirst(request));
     return;
   }
 
-  if (/\.(?:png|webp|jpg|jpeg|svg)$/i.test(url.pathname)) {
+  if (/^\/assets\/.*\.(?:png|webp|jpg|jpeg|svg)$/i.test(url.pathname)) {
     event.respondWith(staleWhileRevalidate(request));
   }
 });
